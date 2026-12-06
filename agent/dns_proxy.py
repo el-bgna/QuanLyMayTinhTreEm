@@ -8,6 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 
 def normalize_domain(raw: str) -> str:
@@ -19,89 +20,7 @@ def normalize_domain(raw: str) -> str:
     return domain
 
 
-class PolicyStore:
-    def __init__(self, initial_domains: set[str], cache_file: Path) -> None:
-        self._lock = threading.Lock()
-        self._blocked: frozenset[str] = frozenset(
-            d for d in (normalize_domain(x) for x in initial_domains) if d
-        )
-        self._version: str | None = None
-        self._cache_file = cache_file
-
-    def get_snapshot(self) -> frozenset[str]:
-        with self._lock:
-            return self._blocked
-
-    def get_version(self) -> str | None:
-        with self._lock:
-            return self._version
-
-    def load_cache(self) -> None:
-        if not self._cache_file.exists():
-            return
-        try:
-            payload = json.loads(self._cache_file.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                return
-            domains = payload.get("blocked_domains", [])
-            if isinstance(domains, list):
-                cleaned = frozenset(d for d in (normalize_domain(str(x)) for x in domains) if d)
-                with self._lock:
-                    if cleaned:
-                        self._blocked = cleaned
-                    ver = payload.get("policy_version")
-                    if ver is not None:
-                        self._version = str(ver)
-            print(
-                f"[policy] Loaded cache from {self._cache_file} "
-                f"(version={self._version}, count={len(self._blocked)})"
-            )
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"[policy] Cache read warning: {exc}")
-
-    def update_from_server(self, domains: list[str], version: str | None) -> bool:
-        cleaned = frozenset(d for d in (normalize_domain(str(x)) for x in domains) if d)
-        with self._lock:
-            changed = (cleaned != self._blocked) or (version is not None and version != self._version)
-            self._blocked = cleaned
-            if version is not None:
-                self._version = str(version)
-            snapshot_list = sorted(self._blocked)
-            ver_to_save = self._version
-
-        try:
-            self._cache_file.parent.mkdir(parents=True, exist_ok=True)
-            self._cache_file.write_text(
-                json.dumps(
-                    {
-                        "policy_version": ver_to_save,
-                        "blocked_domains": snapshot_list,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            print(f"[policy] Cache write warning: {exc}")
-        return changed
-
-
-def build_policy_url(base_url: str, device_id: str | None) -> str:
-    url = base_url.strip()
-    if "{device_id}" in url and device_id:
-        return url.format(device_id=urllib.parse.quote(device_id))
-    if device_id:
-        parsed = urllib.parse.urlparse(url)
-        query = dict(urllib.parse.parse_qsl(parsed.query))
-        if "device_id" not in query:
-            query["device_id"] = device_id
-            new_query = urllib.parse.urlencode(query)
-            return urllib.parse.urlunparse(parsed._replace(query=new_query))
-    return url
-
-
-def extract_policy_payload(data: object) -> tuple[list[str], str | None]:
+def extract_policy_payload(data: Any) -> tuple[list[str], str | None]:
     if not isinstance(data, dict):
         return [], None
 
@@ -137,6 +56,100 @@ def extract_policy_payload(data: object) -> tuple[list[str], str | None]:
     return raw_domains, version
 
 
+class PolicyStore:
+    def __init__(self, initial_domains: set[str], cache_file: Path) -> None:
+        self._lock = threading.Lock()
+        self._blocked: frozenset[str] = frozenset(
+            d for d in (normalize_domain(x) for x in initial_domains) if d
+        )
+        self._version: str | None = None
+        self._cache_file = cache_file
+
+    def get_snapshot(self) -> frozenset[str]:
+        with self._lock:
+            return self._blocked
+
+    def get_version(self) -> str | None:
+        with self._lock:
+            return self._version
+
+    def _persist_cache(self, snapshot_list: list[str], ver_to_save: str | None) -> None:
+        try:
+            self._cache_file.parent.mkdir(parents=True, exist_ok=True)
+            merged: dict[str, Any] = {}
+            if self._cache_file.exists():
+                try:
+                    existing = json.loads(self._cache_file.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict):
+                        merged.update(existing)
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            merged["blocked_domains"] = snapshot_list
+            if ver_to_save is not None:
+                merged["policy_version"] = ver_to_save
+
+            self._cache_file.write_text(
+                json.dumps(merged, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"[policy] Cache write warning: {exc}")
+
+    def load_cache(self) -> None:
+        if not self._cache_file.exists():
+            return
+        try:
+            payload = json.loads(self._cache_file.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return
+            domains, ver = extract_policy_payload(payload)
+            cleaned = frozenset(d for d in (normalize_domain(x) for x in domains) if d)
+            with self._lock:
+                if "blocked_domains" in payload or cleaned:
+                    self._blocked = cleaned
+                if ver is not None:
+                    self._version = str(ver)
+            print(
+                f"[policy] Loaded cache from {self._cache_file} "
+                f"(version={self._version}, count={len(self._blocked)})"
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[policy] Cache read warning: {exc}")
+
+    def update_from_server(self, domains: list[str], version: str | None, persist: bool = True) -> bool:
+        cleaned = frozenset(d for d in (normalize_domain(str(x)) for x in domains) if d)
+        with self._lock:
+            changed = (cleaned != self._blocked) or (version is not None and version != self._version)
+            self._blocked = cleaned
+            if version is not None:
+                self._version = str(version)
+            snapshot_list = sorted(self._blocked)
+            ver_to_save = self._version
+
+        if persist:
+            self._persist_cache(snapshot_list, ver_to_save)
+        return changed
+
+    def apply_policy_dict(self, payload: Any, persist: bool = False) -> bool:
+        domains, version = extract_policy_payload(payload)
+        return self.update_from_server(domains, version, persist=persist)
+
+
+def build_policy_url(base_url: str, device_id: str | None) -> str:
+    url = base_url.strip()
+    if "{device_id}" in url and device_id:
+        return url.format(device_id=urllib.parse.quote(device_id))
+    if device_id:
+        parsed = urllib.parse.urlparse(url)
+        query = dict(urllib.parse.parse_qsl(parsed.query))
+        if "device_id" not in query:
+            query["device_id"] = device_id
+            new_query = urllib.parse.urlencode(query)
+            return urllib.parse.urlunparse(parsed._replace(query=new_query))
+    return url
+
+
 def fetch_policy_once(policy_url: str, timeout: float = 4.0) -> tuple[list[str], str | None]:
     req = urllib.request.Request(
         policy_url,
@@ -164,7 +177,7 @@ def policy_sync_worker(
     while not stop_event.is_set():
         try:
             domains, version = fetch_policy_once(policy_url)
-            changed = store.update_from_server(domains, version)
+            changed = store.update_from_server(domains, version, persist=True)
             if changed:
                 print(
                     f"[policy] Synced from server (version={version}, "
@@ -307,7 +320,7 @@ def main() -> None:
     parser.add_argument(
         "--policy-url",
         default="",
-        help="URL endpoint lấy policy từ Backend FastAPI (vd: http://127.0.0.1:8000/api/policy)",
+        help="URL endpoint lấy policy từ Backend FastAPI (vd: http://127.0.0.1:8000/policy)",
     )
     parser.add_argument("--device-id", default="", help="Mã định danh thiết bị gửi kèm khi lấy policy")
     parser.add_argument(
@@ -334,7 +347,7 @@ def main() -> None:
     if resolved_url:
         try:
             domains, version = fetch_policy_once(resolved_url)
-            store.update_from_server(domains, version)
+            store.update_from_server(domains, version, persist=True)
             print(
                 f"[policy] Initial sync OK from {resolved_url} "
                 f"(version={version}, blocked={sorted(store.get_snapshot())})"
