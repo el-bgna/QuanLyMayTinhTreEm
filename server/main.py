@@ -11,6 +11,13 @@ app = FastAPI(
     version="0.1.0",
 )
 
+CURRENT_POLICY_VERSION = 2
+DEFAULT_BLOCKED_DOMAINS = [
+    "roblox.com",
+    "example.com",
+]
+
+
 @app.get("/health")
 def health_check():
     return {
@@ -19,14 +26,25 @@ def health_check():
         "server_time_utc": datetime.now(timezone.utc).isoformat(),
     }
 
+
 @app.post("/heartbeat")
 def device_heartbeat(device_id: str, policy_version: int = 1):
     # Mô phỏng nhịp tim 60s giữa Agent và Server (Mục 4.3)
-    latest_policy_version = 1
+    latest_policy_version = CURRENT_POLICY_VERSION
     return {
         "device_id": device_id,
         "server_time_utc": datetime.now(timezone.utc).isoformat(),
         "latest_policy_version": latest_policy_version,
         "need_sync": policy_version < latest_policy_version,
         "pending_commands": [],
+    }
+
+
+@app.get("/policy")
+def get_policy(device_id: str | None = None):
+    return {
+        "device_id": device_id,
+        "policy_version": CURRENT_POLICY_VERSION,
+        "blocked_domains": DEFAULT_BLOCKED_DOMAINS,
+        "server_time_utc": datetime.now(timezone.utc).isoformat(),
     }

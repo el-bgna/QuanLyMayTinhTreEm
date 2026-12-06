@@ -24,3 +24,5 @@ build/
 Thumbs.db
 .vscode/*
 !.vscode/extensions.json
+# Local agent policy cache
+agent/policy_cache.json
