@@ -11,6 +11,9 @@ from sqlalchemy.orm import Session
 from server import models
 from server.database import Base, SessionLocal, engine
 
+import hashlib
+import hmac
+
 # Khởi tạo file database khi server chạy
 Base.metadata.create_all(bind=engine)
 
@@ -295,3 +298,148 @@ def list_access_requests(db: Session = Depends(get_db)):
         }
         for r in rows
     ]
+
+
+POLICY_HMAC_SECRET = "ogk_dev_secret_key_change_in_prod"
+
+
+class PolicyUpdateRequest(BaseModel):
+    daily_limit_minutes: int = 120
+    schedule_7x48: dict = {}
+    blocked_domains: list[str] = []
+    blocked_apps: list[str] = []
+    safesearch_enabled: bool = True
+
+
+class RequestDecisionBody(BaseModel):
+    decision: str  # "approved" | "rejected"
+    extra_minutes: int = 0
+    note: str | None = None
+
+
+def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
+    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
+    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+@app.get("/devices")
+def list_devices(db: Session = Depends(get_db)):
+    rows = db.query(models.Device).order_by(models.Device.last_seen.desc()).all()
+    return [
+        {
+            "device_id": d.id,
+            "child_id": d.child_id,
+            "hostname": d.hostname,
+            "os_version": d.os_version,
+            "agent_version": d.agent_version,
+            "current_policy_version": d.current_policy_version,
+            "agent_status": d.agent_status,
+            "uptime_sec": d.uptime_sec,
+            "last_seen": d.last_seen.isoformat() if d.last_seen else None,
+        }
+        for d in rows
+    ]
+
+
+@app.get("/events")
+def list_events(device_id: str | None = None, limit: int = 100, db: Session = Depends(get_db)):
+    query = db.query(models.EventLog)
+    if device_id:
+        query = query.filter(models.EventLog.device_id == device_id)
+    rows = query.order_by(models.EventLog.id.desc()).limit(limit).all()
+    return [
+        {
+            "id": e.id,
+            "device_id": e.device_id,
+            "idempotency_key": e.idempotency_key,
+            "event_type": e.event_type,
+            "target": e.target,
+            "detail": json.loads(e.detail_json or "{}"),
+            "occurred_at": e.occurred_at.isoformat() if e.occurred_at else None,
+        }
+        for e in rows
+    ]
+
+
+@app.put("/policy/{device_id}")
+def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
+    policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+
+    next_version = policy.policy_version + 1
+    clean_domains = [d.strip().lower() for d in payload.blocked_domains if d.strip()]
+    clean_apps = [a.strip() for a in payload.blocked_apps if a.strip()]
+
+    policy.policy_version = next_version
+    policy.daily_limit_minutes = payload.daily_limit_minutes
+    policy.schedule_7x48_json = json.dumps(payload.schedule_7x48)
+    policy.blocked_domains_json = json.dumps(clean_domains)
+    policy.blocked_apps_json = json.dumps(clean_apps)
+    policy.safesearch_enabled = payload.safesearch_enabled
+    policy.signature = sign_policy_payload(device_id, next_version, payload.daily_limit_minutes, clean_domains)
+    policy.updated_at = utcnow()
+
+    audit = models.AuditLog(
+        actor="parent1",
+        action="update_policy",
+        target=device_id,
+        detail_json=json.dumps({"policy_version": next_version, "daily_limit_minutes": payload.daily_limit_minutes}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(policy)
+
+    return {
+        "device_id": policy.device_id,
+        "policy_version": policy.policy_version,
+        "daily_limit_minutes": policy.daily_limit_minutes,
+        "schedule_7x48": json.loads(policy.schedule_7x48_json or "{}"),
+        "blocked_domains": json.loads(policy.blocked_domains_json or "[]"),
+        "blocked_apps": json.loads(policy.blocked_apps_json or "[]"),
+        "safesearch_enabled": policy.safesearch_enabled,
+        "signature": policy.signature,
+    }
+
+
+@app.post("/requests/{request_id}/decision")
+def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Session = Depends(get_db)):
+    if payload.decision not in ("approved", "rejected"):
+        raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
+
+    req = db.query(models.AccessRequest).filter(models.AccessRequest.id == request_id).first()
+    if not req:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    now = utcnow()
+    req.status = payload.decision
+    req.extra_minutes = payload.extra_minutes if payload.decision == "approved" else 0
+    req.decision_note = payload.note
+    req.decided_at = now
+
+    if payload.decision == "approved" and req.request_type == "extend_time" and payload.extra_minutes > 0:
+        policy = db.query(models.Policy).filter(models.Policy.device_id == req.device_id).first()
+        if policy:
+            next_version = policy.policy_version + 1
+            policy.daily_limit_minutes += payload.extra_minutes
+            policy.policy_version = next_version
+            domains = json.loads(policy.blocked_domains_json or "[]")
+            policy.signature = sign_policy_payload(req.device_id, next_version, policy.daily_limit_minutes, domains)
+            policy.updated_at = now
+
+    audit = models.AuditLog(
+        actor="parent1",
+        action=f"request_{payload.decision}",
+        target=str(request_id),
+        detail_json=json.dumps({"device_id": req.device_id, "extra_minutes": req.extra_minutes, "note": payload.note}),
+    )
+    db.add(audit)
+    db.commit()
+    db.refresh(req)
+
+    return {
+        "id": req.id,
+        "status": req.status,
+        "extra_minutes": req.extra_minutes,
+        "decision_note": req.decision_note,
+    }
