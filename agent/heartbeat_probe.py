@@ -1,16 +1,22 @@
+﻿from __future__ import annotations
+
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
 import socket
 import threading
 import time
 import urllib.error
-import urllib.parse
-import urllib.request
+from pathlib import Path
+from typing import Any
 
 from agent.process_guard import ProcessGuard
+from agent.server_client import (
+    DEFAULT_AUTH_FILE,
+    DEFAULT_CACHE_FILE,
+    ServerClient,
+)
 from agent.time_guard import (
     TimePolicy,
     UsageTimeGuard,
@@ -18,114 +24,44 @@ from agent.time_guard import (
     parse_time_policy,
 )
 
+DEFAULT_VM_SERVER_URL = os.getenv("OGK_SERVER_URL", "http://10.0.2.2:8000")
+
 
 def default_device_id() -> str:
-    host = socket.gethostname().strip() or "win11-test"
-    node = platform.node().strip() or "unknown"
+    host = socket.gethostname().strip() or "win11-vm"
+    node = platform.node().strip() or host
     return f"{host}-{node}"
 
 
-def send_heartbeat(server_url: str, device_id: str, policy_version: int, timeout: float = 5.0) -> dict:
-    base_url = server_url.rstrip("/")
-    query = urllib.parse.urlencode({
-        "device_id": device_id,
-        "policy_version": policy_version,
-    })
-    url = f"{base_url}/heartbeat?{query}"
-    req = urllib.request.Request(url, data=b"", method="POST")
-    req.add_header("Accept", "application/json")
-
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
-
-
-def fetch_policy(server_url: str, timeout: float = 5.0) -> dict | None:
-    base_url = server_url.rstrip("/")
-    url = f"{base_url}/policy"
-    req = urllib.request.Request(url, method="GET")
-    req.add_header("Accept", "application/json")
-
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        data = json.loads(raw) if raw else {}
-        return data if isinstance(data, dict) else None
-
-
-def load_initial_time_policy(cache_path: Path) -> TimePolicy:
-    if not cache_path.exists():
-        return TimePolicy()
+def _load_cache_dict(cache_file: Path) -> dict[str, Any]:
+    if not cache_file.exists():
+        return {}
     try:
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        return parse_time_policy(cached)
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return TimePolicy()
+        return {}
 
 
-def load_initial_blocked_processes(cache_path: Path) -> list[str]:
-    if not cache_path.exists():
-        return []
-    try:
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        if isinstance(cached, dict) and isinstance(cached.get("blocked_processes"), list):
-            return [str(x) for x in cached["blocked_processes"]]
-    except Exception:
-        pass
+def _extract_blocked_apps(policy_data: dict[str, Any]) -> list[str]:
+    apps = policy_data.get("blocked_apps")
+    if isinstance(apps, list) and apps:
+        return [str(x).strip() for x in apps if str(x).strip()]
+    procs = policy_data.get("blocked_processes")
+    if isinstance(procs, list):
+        return [str(x).strip() for x in procs if str(x).strip()]
     return []
 
 
-def sync_policies(
-    server_url: str,
+def _apply_policy(
+    policy_data: dict[str, Any],
     guard: UsageTimeGuard,
     proc_guard: ProcessGuard,
-    cache_path: Path,
-    timeout: float = 5.0,
-) -> int | None:
-    data = fetch_policy(server_url, timeout=timeout)
-    if not data:
-        return None
-
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError as exc:
-        print(f"[probe] Cache write warning: {exc}")
-
-    guard.update_policy(parse_time_policy(data))
-    updated_procs = proc_guard.update_policy(data)
-
-    container = data.get("data") if isinstance(data.get("data"), dict) else data
-    ver = container.get("policy_version") if isinstance(container, dict) else None
-    try:
-        parsed_ver = int(ver) if ver is not None else None
-    except (ValueError, TypeError):
-        parsed_ver = None
-
-    print(
-        f"[probe] Updated policy from server "
-        f"(version={parsed_ver}, blocked_processes={updated_procs})"
-    )
-    return parsed_ver
-
-
-def _extract_server_version(heartbeat_resp: dict) -> int | None:
-    if not isinstance(heartbeat_resp, dict):
-        return None
-    for key in ("latest_policy_version", "policy_version", "version"):
-        if key in heartbeat_resp and heartbeat_resp[key] is not None:
-            try:
-                return int(heartbeat_resp[key])
-            except (ValueError, TypeError):
-                pass
-    data = heartbeat_resp.get("data")
-    if isinstance(data, dict):
-        for key in ("latest_policy_version", "policy_version", "version"):
-            if key in data and data[key] is not None:
-                try:
-                    return int(data[key])
-                except (ValueError, TypeError):
-                    pass
-    return None
+) -> list[str]:
+    guard.update_policy(parse_time_policy(policy_data))
+    blocked_apps = _extract_blocked_apps(policy_data)
+    updated = proc_guard.update_policy(blocked_apps)
+    return [str(x) for x in updated] if isinstance(updated, (list, set, tuple)) else blocked_apps
 
 
 def main() -> None:
@@ -133,7 +69,12 @@ def main() -> None:
     parser.add_argument(
         "--server",
         default=os.getenv("OGK_SERVER_URL", "http://10.0.2.2:8000"),
-        help="Base URL của Server (mặc định đọc từ OGK_SERVER_URL hoặc http://10.0.2.2:8000)",
+        help="Server base URL (default: OGK_SERVER_URL or http://10.0.2.2:8000)",
+    )
+    parser.add_argument(
+        "--token",
+        default=os.getenv("OGK_DEVICE_TOKEN", ""),
+        help="Device bearer token (default: OGK_DEVICE_TOKEN or auth-file)",
     )
     parser.add_argument(
         "--device-id",
@@ -141,10 +82,30 @@ def main() -> None:
         help="Mã định danh thiết bị thử nghiệm",
     )
     parser.add_argument(
+        "--enroll-code",
+        default=os.getenv("OGK_ENROLL_CODE", ""),
+        help="Mã enroll nếu thiết bị chưa có device_token trong auth-file",
+    )
+    parser.add_argument(
+        "--auth-file",
+        default=str(DEFAULT_AUTH_FILE),
+        help="File lưu device_id, device_token và policy_version",
+    )
+    parser.add_argument(
+        "--cache-file",
+        default=os.getenv("OGK_POLICY_CACHE_FILE", str(DEFAULT_CACHE_FILE)),
+        help="File lưu cache policy cục bộ",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=os.getenv("OGK_USAGE_STATE_FILE", "agent/usage_state.json"),
+        help="File lưu trạng thái thời gian sử dụng",
+    )
+    parser.add_argument(
         "--policy-version",
         type=int,
         default=int(os.getenv("OGK_POLICY_VERSION", "0")),
-        help="Phiên bản policy hiện tại trên thiết bị",
+        help="Phiên bản policy hiện tại trên thiết bị (nếu chưa có trong auth-file)",
     )
     parser.add_argument(
         "--interval",
@@ -156,17 +117,7 @@ def main() -> None:
         "--guard-tick",
         type=float,
         default=float(os.getenv("OGK_GUARD_TICK", "5.0")),
-        help="Chu kỳ cập nhật bộ đếm thời gian sử dụng (giây)",
-    )
-    parser.add_argument(
-        "--state-file",
-        default=os.getenv("OGK_USAGE_STATE_FILE", "agent/usage_state.json"),
-        help="File lưu trạng thái thời gian sử dụng trong ngày",
-    )
-    parser.add_argument(
-        "--cache-file",
-        default=os.getenv("OGK_POLICY_CACHE_FILE", "agent/policy_cache.json"),
-        help="File cache policy cục bộ để đọc/ghi cấu hình",
+        help="Chu kỳ cập nhật bộ đếm thực/ghi cấu hình",
     )
     parser.add_argument(
         "--process-dry-run",
@@ -181,17 +132,40 @@ def main() -> None:
     args = parser.parse_args()
 
     cache_path = Path(args.cache_file)
-    initial_policy = load_initial_time_policy(cache_path)
-    initial_procs = load_initial_blocked_processes(cache_path)
+    client = ServerClient(
+        base_url=args.server,
+        auth_file=Path(args.auth_file),
+        cache_file=cache_path,
+    )
+
+    if args.enroll_code.strip():
+        enr = client.enroll(args.enroll_code.strip())
+        print("[probe] Enrolled:", json.dumps(enr, ensure_ascii=False))
+    elif args.device_id.strip() and not client.device_id:
+        client.state["device_id"] = args.device_id.strip()
+        client._save_auth_state()
+
+    explicit_token = args.token.strip()
+    if explicit_token:
+        client.state["device_token"] = explicit_token
+        if args.device_id.strip():
+            client.state["device_id"] = args.device_id.strip()
+        client._save_auth_state()
+
+    if "policy_version" not in client.state and args.policy_version > 0:
+        client.set_policy_version(args.policy_version)
+
+    effective_device_id = client.device_id or args.device_id
+    cached_data = _load_cache_dict(cache_path)
+
+    initial_policy = parse_time_policy(cached_data) if cached_data else TimePolicy()
+    initial_procs = _extract_blocked_apps(cached_data)
 
     guard = UsageTimeGuard(state_file=Path(args.state_file), policy=initial_policy)
     proc_guard = ProcessGuard(
         blocked_processes=initial_procs,
         dry_run=args.process_dry_run,
     )
-
-    current_version = args.policy_version
-    synced_once = False
 
     stop_event = threading.Event()
     worker_thread = threading.Thread(
@@ -201,33 +175,43 @@ def main() -> None:
     )
     worker_thread.start()
 
+    start_mono = time.monotonic()
     print(
-        f"[probe] server={args.server} | device_id={args.device_id} | "
-        f"policy_version={current_version} | state_file={args.state_file} | "
-        f"process_dry_run={args.process_dry_run}"
+        f"[probe] server={client.base_url} | device_id={effective_device_id} | "
+        f"has_token={bool(client.device_token)} | policy_version={client.policy_version} | "
+        f"state_file={args.state_file} | process_dry_run={args.process_dry_run}"
     )
 
     try:
-        while True:
+        while not stop_event.is_set():
+            uptime_sec = int(time.monotonic() - start_mono)
             try:
-                payload = send_heartbeat(
-                    server_url=args.server,
-                    device_id=args.device_id,
-                    policy_version=current_version,
+                if not client.device_token:
+                    raise RuntimeError(
+                        "Thiếu token; hãy truyền --token, đặt OGK_DEVICE_TOKEN, hoặc enroll bằng --enroll-code"
+                    )
+                sync_res = client.heartbeat_and_sync(
+                    uptime_sec=uptime_sec,
+                    agent_status="running",
                 )
-                print("[probe] OK:", json.dumps(payload, ensure_ascii=False))
+                print("[probe] OK:", json.dumps(sync_res["heartbeat"], ensure_ascii=False))
 
-                server_ver = _extract_server_version(payload)
-                should_sync = (not synced_once) or (
-                    server_ver is not None and server_ver != current_version
-                )
-                if should_sync:
-                    new_ver = sync_policies(args.server, guard, proc_guard, cache_path)
-                    synced_once = True
-                    if new_ver is not None:
-                        current_version = new_ver
-                    elif server_ver is not None:
-                        current_version = server_ver
+                if sync_res["need_sync"] and isinstance(sync_res.get("policy"), dict):
+                    pol = sync_res["policy"]
+                    active_apps = _apply_policy(pol, guard, proc_guard)
+                    print(
+                        "[probe] Policy synced:",
+                        json.dumps(
+                            {
+                                "policy_version": pol.get("policy_version"),
+                                "daily_limit_minutes": pol.get("daily_limit_minutes"),
+                                "blocked_domains": pol.get("blocked_domains"),
+                                "blocked_apps": active_apps,
+                                "safesearch_enabled": pol.get("safesearch_enabled"),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
                 print(f"[probe] HTTP {exc.code}: {body}")
@@ -244,11 +228,15 @@ def main() -> None:
 
             if args.once:
                 break
-            time.sleep(max(1, args.interval))
+            if stop_event.wait(max(1.0, float(args.interval))):
+                break
+    except KeyboardInterrupt:
+        print("\n[probe] Stopping probe...")
     finally:
         stop_event.set()
-        worker_thread.join(timeout=2.0)
+        worker_thread.join(timeout=3.0)
 
 
 if __name__ == "__main__":
     main()
+
