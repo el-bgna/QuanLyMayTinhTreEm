@@ -1,18 +1,19 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import secrets
 import string
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from server import models
 from server.database import Base, SessionLocal, engine
-
-import hashlib
-import hmac
 
 # Khởi tạo file database khi server chạy
 Base.metadata.create_all(bind=engine)
@@ -22,6 +23,17 @@ app = FastAPI(
     description="Hệ thống hỗ trợ quản lý sử dụng máy tính của trẻ em - Minh bạch & Đồng hành",
     version="0.1.0",
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+POLICY_HMAC_SECRET = "ogk_dev_secret_key_change_in_prod"
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def utcnow() -> datetime:
@@ -36,9 +48,30 @@ def get_db():
         db.close()
 
 
+def verify_device_token(
+    db: Session,
+    device_id: str,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> models.Device:
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = credentials.credentials.strip()
+    if not hmac.compare_digest(device.device_token or "", token):
+        raise HTTPException(status_code=401, detail="Invalid device token")
+    return device
+
+
 def generate_enroll_code(length: int = 8) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
+    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
+    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
 @app.on_event("startup")
@@ -98,6 +131,20 @@ class AccessRequestCreate(BaseModel):
     request_type: str
     target: str
     reason: str | None = None
+
+
+class PolicyUpdateRequest(BaseModel):
+    daily_limit_minutes: int = 120
+    schedule_7x48: dict = {}
+    blocked_domains: list[str] = []
+    blocked_apps: list[str] = []
+    safesearch_enabled: bool = True
+
+
+class RequestDecisionBody(BaseModel):
+    decision: str  # "approved" | "rejected"
+    extra_minutes: int = 0
+    note: str | None = None
 
 
 @app.get("/health")
@@ -188,10 +235,12 @@ def enroll_device(payload: EnrollRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/heartbeat")
-def device_heartbeat(payload: HeartbeatRequest, db: Session = Depends(get_db)):
-    device = db.query(models.Device).filter(models.Device.id == payload.device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
+def device_heartbeat(
+    payload: HeartbeatRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    device = verify_device_token(db, payload.device_id, credentials)
 
     now = utcnow()
     device.last_seen = now
@@ -231,10 +280,12 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
 
 
 @app.post("/events")
-def ingest_events(payload: EventsBatchRequest, db: Session = Depends(get_db)):
-    device = db.query(models.Device).filter(models.Device.id == payload.device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
+def ingest_events(
+    payload: EventsBatchRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    verify_device_token(db, payload.device_id, credentials)
 
     accepted = 0
     deduplicated = 0
@@ -265,10 +316,12 @@ def ingest_events(payload: EventsBatchRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/requests", status_code=201)
-def create_access_request(payload: AccessRequestCreate, db: Session = Depends(get_db)):
-    device = db.query(models.Device).filter(models.Device.id == payload.device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
+def create_access_request(
+    payload: AccessRequestCreate,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    verify_device_token(db, payload.device_id, credentials)
 
     req = models.AccessRequest(
         device_id=payload.device_id,
@@ -298,28 +351,6 @@ def list_access_requests(db: Session = Depends(get_db)):
         }
         for r in rows
     ]
-
-
-POLICY_HMAC_SECRET = "ogk_dev_secret_key_change_in_prod"
-
-
-class PolicyUpdateRequest(BaseModel):
-    daily_limit_minutes: int = 120
-    schedule_7x48: dict = {}
-    blocked_domains: list[str] = []
-    blocked_apps: list[str] = []
-    safesearch_enabled: bool = True
-
-
-class RequestDecisionBody(BaseModel):
-    decision: str  # "approved" | "rejected"
-    extra_minutes: int = 0
-    note: str | None = None
-
-
-def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
-    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
-    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
 @app.get("/devices")
