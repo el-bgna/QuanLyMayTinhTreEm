@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}Đồng hành cùng con{% endblock %} — Đồng hành cùng con</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span>Đồng hành cùng con</span>
+    </div>
+    {% if user %}
+    <div class="nav-links">
+      <a href="/dashboard">Phụ huynh</a>
+      <a href="/child-view">Góc của em (Minh bạch)</a>
+      <form action="/logout" method="post" style="display:inline;">
+        <button type="submit" class="nav-logout">Đăng xuất</button>
+      </form>
+    </div>
+    {% endif %}
+  </nav>
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
