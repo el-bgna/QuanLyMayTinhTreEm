@@ -24,12 +24,12 @@ from agent.time_guard import (
     parse_time_policy,
 )
 
-DEFAULT_VM_SERVER_URL = os.getenv("OGK_SERVER_URL", "http://10.0.2.2:8000")
+DEFAULT_SERVER_URL = os.getenv("OGK_SERVER_URL", "http://192.168.52.74:8000")
 
 
 def default_device_id() -> str:
-    host = socket.gethostname().strip() or "win11-vm"
-    node = platform.node().strip() or host
+    host = socket.gethostname().strip() or "win11-test"
+    node = platform.node().strip() or "unknown"
     return f"{host}-{node}"
 
 
@@ -68,8 +68,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Probe /heartbeat endpoint from Win11-test VM to Server")
     parser.add_argument(
         "--server",
-        default=os.getenv("OGK_SERVER_URL", "http://10.0.2.2:8000"),
-        help="Server base URL (default: OGK_SERVER_URL or http://10.0.2.2:8000)",
+        default=os.getenv("OGK_SERVER_URL", "http://192.168.52.74:8000"),
+        help="Server base URL (default: OGK_SERVER_URL or http://192.168.52.74:8000)",
+    )
+    parser.add_argument(
+        "--device-id",
+        default=os.getenv("OGK_DEVICE_ID", default_device_id()),
+        help="Device identifier (default: OGK_DEVICE_ID or hostname)",
     )
     parser.add_argument(
         "--token",
@@ -77,57 +82,52 @@ def main() -> None:
         help="Device bearer token (default: OGK_DEVICE_TOKEN or auth-file)",
     )
     parser.add_argument(
-        "--device-id",
-        default=os.getenv("OGK_DEVICE_ID", default_device_id()),
-        help="Mã định danh thiết bị thử nghiệm",
-    )
-    parser.add_argument(
-        "--enroll-code",
-        default=os.getenv("OGK_ENROLL_CODE", ""),
-        help="Mã enroll nếu thiết bị chưa có device_token trong auth-file",
-    )
-    parser.add_argument(
-        "--auth-file",
-        default=str(DEFAULT_AUTH_FILE),
-        help="File lưu device_id, device_token và policy_version",
-    )
-    parser.add_argument(
-        "--cache-file",
-        default=os.getenv("OGK_POLICY_CACHE_FILE", str(DEFAULT_CACHE_FILE)),
-        help="File lưu cache policy cục bộ",
-    )
-    parser.add_argument(
-        "--state-file",
-        default=os.getenv("OGK_USAGE_STATE_FILE", "agent/usage_state.json"),
-        help="File lưu trạng thái thời gian sử dụng",
-    )
-    parser.add_argument(
         "--policy-version",
         type=int,
         default=int(os.getenv("OGK_POLICY_VERSION", "0")),
-        help="Phiên bản policy hiện tại trên thiết bị (nếu chưa có trong auth-file)",
+        help="Current local policy version if not already stored in auth-file",
     )
     parser.add_argument(
         "--interval",
         type=int,
         default=int(os.getenv("OGK_HEARTBEAT_INTERVAL", "60")),
-        help="Chu kỳ gửi heartbeat tính bằng giây (mặc định 60s)",
+        help="Heartbeat interval in seconds (default: 60s)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single heartbeat and guard cycle then exit",
+    )
+    parser.add_argument(
+        "--enroll-code",
+        default=os.getenv("OGK_ENROLL_CODE", ""),
+        help="Enrollment code if device has not enrolled yet",
+    )
+    parser.add_argument(
+        "--auth-file",
+        default=str(DEFAULT_AUTH_FILE),
+        help="Path to device auth state JSON file",
+    )
+    parser.add_argument(
+        "--cache-file",
+        default=os.getenv("OGK_POLICY_CACHE_FILE", str(DEFAULT_CACHE_FILE)),
+        help="Path to local policy cache JSON file",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=os.getenv("OGK_USAGE_STATE_FILE", "agent/usage_state.json"),
+        help="Path to usage time state JSON file",
     )
     parser.add_argument(
         "--guard-tick",
         type=float,
         default=float(os.getenv("OGK_GUARD_TICK", "5.0")),
-        help="Chu kỳ cập nhật bộ đếm thực/ghi cấu hình",
+        help="Usage guard worker tick interval in seconds",
     )
     parser.add_argument(
         "--process-dry-run",
         action="store_true",
-        help="Chỉ ghi nhận tiến trình khớp danh sách cấm mà không tắt tiến trình thật",
-    )
-    parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Chỉ chạy 1 vòng rồi thoát (tiện để test nhanh)",
+        help="Log matched processes without terminating them",
     )
     args = parser.parse_args()
 
@@ -150,7 +150,6 @@ def main() -> None:
         client.state["device_token"] = explicit_token
         if args.device_id.strip():
             client.state["device_id"] = args.device_id.strip()
-        client._save_auth_state()
 
     if "policy_version" not in client.state and args.policy_version > 0:
         client.set_policy_version(args.policy_version)
@@ -188,7 +187,7 @@ def main() -> None:
             try:
                 if not client.device_token:
                     raise RuntimeError(
-                        "Thiếu token; hãy truyền --token, đặt OGK_DEVICE_TOKEN, hoặc enroll bằng --enroll-code"
+                        "Thiếu device token: truyền --token <tok_...> hoặc đặt biến môi trường OGK_DEVICE_TOKEN"
                     )
                 sync_res = client.heartbeat_and_sync(
                     uptime_sec=uptime_sec,
@@ -239,4 +238,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
