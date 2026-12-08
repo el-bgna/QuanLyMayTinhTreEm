@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Hôm nay em đã dùng gì{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>Hôm nay em đã dùng gì?</h2>
+  <p>Ứng dụng này giúp ba mẹ và <strong>{{ child.name }}</strong> cùng sắp xếp thời gian học và chơi hợp lý — không phải phần mềm theo dõi lén.</p>
+  <p><strong>Tổng thời gian đã ghi nhận:</strong> {{ total_minutes }} phút | <strong>Hạn mức ngày thường:</strong> {{ child.daily_quota_weekday_min }} phút</p>
+</div>
+
+<div class="card">
+  <h3>Các mục đã ghi nhận hôm nay</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Hoạt động</th>
+          <th>Tên ứng dụng / trang</th>
+          <th>Thời gian (phút)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in events %}
+        <tr>
+          <td>{{ ev.type }}</td>
+          <td>{{ ev.subject }}</td>
+          <td>{{ ev.duration_sec // 60 }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="hint-text">Hôm nay chưa có mục nào được ghi nhận.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Nhật ký thay đổi luật của ba mẹ</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Khi nào</th>
+          <th>Thay đổi</th>
+          <th>Giá trị mới</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for log in logs %}
+        <tr>
+          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ log.field_changed }}</td>
+          <td>{{ log.new_value }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="hint-text">Chưa có thay đổi luật nào.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

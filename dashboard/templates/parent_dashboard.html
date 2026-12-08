@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% block title %}Dashboard phụ huynh{% endblock %}
+{% block content %}
+<h2>Bảng điều khiển phụ huynh — Bé {{ child.name }} (Policy v{{ child.policy_version }})</h2>
+
+<div class="grid">
+  <div class="card">
+    <div class="stat-label">Thời gian đã dùng</div>
+    <div class="stat-num">{{ total_minutes }} phút</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Số lần bị chặn</div>
+    <div class="stat-num">{{ blocked_count }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Hạn mức ngày thường</div>
+    <div class="stat-num">{{ child.daily_quota_weekday_min }} phút</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Hạn mức cuối tuần</div>
+    <div class="stat-num">{{ child.daily_quota_weekend_min }} phút</div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Cấu hình hạn mức & danh sách chặn</h3>
+  <form method="post" action="/children/{{ child.id }}/policy">
+    <div class="form-row">
+      <div class="form-group">
+        <label for="quota_weekday">Hạn mức ngày thường (phút)</label>
+        <input id="quota_weekday" type="number" name="quota_weekday" value="{{ child.daily_quota_weekday_min }}" min="1" max="720" required />
+      </div>
+      <div class="form-group">
+        <label for="quota_weekend">Hạn mức cuối tuần (phút)</label>
+        <input id="quota_weekend" type="number" name="quota_weekend" value="{{ child.daily_quota_weekend_min }}" min="1" max="720" required />
+      </div>
+    </div>
+    <div class="form-group">
+      <label for="blocked_domains">Tên miền chặn (tên miền cấp hai, cách nhau bởi dấu phẩy)</label>
+      <input id="blocked_domains" type="text" name="blocked_domains" value="{{ child.blocked_domains }}" />
+    </div>
+    <div class="form-group">
+      <label for="blocked_apps">Ứng dụng chặn (tên tiến trình, cách nhau bởi dấu phẩy)</label>
+      <input id="blocked_apps" type="text" name="blocked_apps" value="{{ child.blocked_apps }}" />
+    </div>
+    <button type="submit" class="primary">Lưu chính sách mới</button>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Yêu cầu từ bé ("Xin thêm giờ" / "Chặn nhầm")</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Loại</th>
+          <th>Nội dung</th>
+          <th>Trạng thái</th>
+          <th>Thao tác</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in requests %}
+        <tr>
+          <td>{{ r.req_type }}</td>
+          <td>{{ r.detail }}</td>
+          <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+          <td>
+            {% if r.status == "pending" %}
+            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
+              <input type="hidden" name="decision" value="approved" />
+              <button type="submit" class="primary">Duyệt</button>
+            </form>
+            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
+              <input type="hidden" name="decision" value="rejected" />
+              <button type="submit">Từ chối</button>
+            </form>
+            {% else %}
+            <span class="hint-text">Đã xử lý</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Sự kiện hoạt động gần đây</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời điểm</th>
+          <th>Loại</th>
+          <th>Đối tượng</th>
+          <th>Thời lượng (giây)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in events %}
+        <tr>
+          <td>{{ ev.ts.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ ev.type }}</td>
+          <td>{{ ev.subject }}</td>
+          <td>{{ ev.duration_sec }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Nhật ký thay đổi luật (Audit Log)</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời gian</th>
+          <th>Người đổi</th>
+          <th>IP</th>
+          <th>Mục</th>
+          <th>Cũ → Mới</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for log in logs %}
+        <tr>
+          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ log.actor }}</td>
+          <td>{{ log.ip_address }}</td>
+          <td>{{ log.field_changed }}</td>
+          <td>{{ log.old_value }} → {{ log.new_value }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Quyền riêng tư & Xóa dữ liệu</h3>
+  <p class="hint-text">Chỉ lưu siêu dữ liệu cần thiết; không lưu URL đầy đủ, nội dung tin nhắn hay ảnh chụp màn hình.</p>
+  <form method="post" action="/children/{{ child.id }}/delete-data"
+        onsubmit="return confirm('Xóa toàn bộ dữ liệu sử dụng của bé?');">
+    <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
+  </form>
+</div>
+{% endblock %}

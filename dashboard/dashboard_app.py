@@ -1,0 +1,323 @@
+from datetime import datetime, timezone
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+import httpx
+from passlib.context import CryptContext
+
+BASE_DIR = Path(__file__).resolve().parent
+SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8001")
+
+app = FastAPI(title="Đồng hành cùng con — Dashboard")
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
+
+pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
+
+# Tạm giữ tài khoản phụ huynh phía dashboard cho tới khi server có route /auth/* riêng
+USERS: dict[str, dict[str, Any]] = {
+    "parent@example.com": {
+        "id": 1,
+        "email": "parent@example.com",
+        "password_hash": pwd_context.hash("MatKhauAnToan123!"),
+        "role": "parent",
+    }
+}
+SESSIONS: dict[str, str] = {}
+SELECTED_DEVICE: dict[str, str] = {}  # user_email -> device_id
+
+
+def get_current_user(request: Request) -> dict[str, Any] | None:
+    token = request.cookies.get("ogk_dash_session")
+    if not token or token not in SESSIONS:
+        return None
+    return USERS.get(SESSIONS[token])
+
+
+def parse_csv_list(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def parse_dt(val: str | None) -> datetime:
+    if not val:
+        return datetime.now(timezone.utc)
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
+    devices: list[dict[str, Any]] = []
+    raw_events: list[dict[str, Any]] = []
+    raw_requests: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_dev = client.get("/devices")
+            if r_dev.status_code == 200:
+                devices = r_dev.json()
+        except httpx.HTTPError:
+            devices = []
+
+        selected_id = SELECTED_DEVICE.get(user_email)
+        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
+        active_device_id = selected_id if selected_id in device_ids else (device_ids[0] if device_ids else None)
+        if active_device_id:
+            SELECTED_DEVICE[user_email] = active_device_id
+
+        try:
+            r_ev = client.get("/events", params={"device_id": active_device_id, "limit": 100})
+            if r_ev.status_code == 200:
+                raw_events = r_ev.json()
+        except httpx.HTTPError:
+            raw_events = []
+
+        try:
+            r_req = client.get("/requests")
+            if r_req.status_code == 200:
+                all_req = r_req.json()
+                raw_requests = [x for x in all_req if not active_device_id or x.get("device_id") == active_device_id]
+        except httpx.HTTPError:
+            raw_requests = []
+
+        if active_device_id:
+            try:
+                r_pol = client.get(f"/policy/{active_device_id}")
+                if r_pol.status_code == 200:
+                    policy_data = r_pol.json()
+            except httpx.HTTPError:
+                policy_data = None
+
+    active_device = next((d for d in devices if d.get("device_id") == active_device_id), None)
+    daily_limit = policy_data["daily_limit_minutes"] if policy_data else 120
+    blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
+    blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
+
+    events = []
+    total_sec = 0
+    blocked_count = 0
+    for e in raw_events:
+        detail = e.get("detail") or {}
+        dur = int(detail.get("duration_sec") or 0)
+        total_sec += dur
+        ev_type = e.get("event_type") or "event"
+        if "block" in ev_type:
+            blocked_count += 1
+        events.append({
+            "ts": parse_dt(e.get("occurred_at")),
+            "type": ev_type,
+            "subject": e.get("target") or detail.get("subject") or "-",
+            "duration_sec": dur,
+        })
+
+    requests_view = [
+        {
+            "id": r.get("id"),
+            "req_type": r.get("request_type") or "request",
+            "detail": r.get("reason") or r.get("target") or "",
+            "status": r.get("status") or "pending",
+        }
+        for r in raw_requests
+    ]
+
+    child = {
+        "id": active_device.get("child_id", 1) if active_device else 1,
+        "device_id": active_device_id,
+        "name": f"Thiết bị {active_device['hostname']}" if active_device else "Chưa ghép đôi thiết bị",
+        "policy_version": policy_data.get("policy_version", 1) if policy_data else 1,
+        "daily_quota_weekday_min": daily_limit,
+        "daily_quota_weekend_min": daily_limit,
+        "blocked_domains": ", ".join(blocked_domains_list),
+        "blocked_apps": ", ".join(blocked_apps_list),
+    }
+
+    return {
+        "child": child,
+        "devices": devices,
+        "total_minutes": total_sec // 60,
+        "blocked_count": blocked_count,
+        "events": events,
+        "requests": requests_view,
+        "logs": [],
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request):
+    if not get_current_user(request):
+        return RedirectResponse("/login", status_code=302)
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.get("/signup", response_class=HTMLResponse)
+def signup_page(request: Request):
+    return templates.TemplateResponse(request=request, name="signup.html", context={"user": None, "error": None})
+
+
+@app.post("/signup")
+def signup(
+    request: Request,
+    email: str = Form(...),
+    password: str = Form(...),
+    confirm_password: str = Form(...),
+    child_name: str = Form(...),
+):
+    clean_email = email.strip().lower()
+    if clean_email in USERS:
+        return templates.TemplateResponse(
+            request=request, name="signup.html",
+            context={"user": None, "error": "Email này đã được đăng ký."}, status_code=400,
+        )
+    if len(password) < 10:
+        return templates.TemplateResponse(
+            request=request, name="signup.html",
+            context={"user": None, "error": "Mật khẩu phải có ít nhất 10 ký tự."}, status_code=400,
+        )
+    if password != confirm_password:
+        return templates.TemplateResponse(
+            request=request, name="signup.html",
+            context={"user": None, "error": "Mật khẩu nhập lại không khớp."}, status_code=400,
+        )
+    if not child_name.strip():
+        return templates.TemplateResponse(
+            request=request, name="signup.html",
+            context={"user": None, "error": "Vui lòng nhập tên của bé."}, status_code=400,
+        )
+
+    USERS[clean_email] = {
+        "id": len(USERS) + 1,
+        "email": clean_email,
+        "password_hash": pwd_context.hash(password),
+        "role": "parent",
+    }
+    token = secrets.token_urlsafe(24)
+    SESSIONS[token] = clean_email
+    resp = RedirectResponse("/dashboard", status_code=302)
+    resp.set_cookie("ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600)
+    return resp
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return templates.TemplateResponse(request=request, name="login.html", context={"user": None, "error": None})
+
+
+@app.post("/login")
+def login(request: Request, email: str = Form(...), password: str = Form(...)):
+    clean_email = email.strip().lower()
+    user = USERS.get(clean_email)
+    if not user or not pwd_context.verify(password, user["password_hash"]):
+        return templates.TemplateResponse(
+            request=request, name="login.html",
+            context={"user": None, "error": "Email hoặc mật khẩu không đúng."}, status_code=401,
+        )
+    token = secrets.token_urlsafe(24)
+    SESSIONS[token] = clean_email
+    resp = RedirectResponse("/dashboard", status_code=302)
+    resp.set_cookie("ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600)
+    return resp
+
+
+@app.post("/logout")
+def logout(request: Request):
+    token = request.cookies.get("ogk_dash_session")
+    if token:
+        SESSIONS.pop(token, None)
+    resp = RedirectResponse("/login", status_code=302)
+    resp.delete_cookie("ogk_dash_session")
+    return resp
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def parent_dashboard(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    data = fetch_dashboard_data(user["email"])
+    return templates.TemplateResponse(
+        request=request,
+        name="parent_dashboard.html",
+        context={"user": user, **data},
+    )
+
+
+@app.post("/children/{child_id}/policy")
+def update_policy(
+    child_id: int,
+    request: Request,
+    quota_weekday: int = Form(...),
+    quota_weekend: int = Form(...),
+    blocked_domains: str = Form(""),
+    blocked_apps: str = Form(""),
+):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            client.put(
+                f"/policy/{device_id}",
+                json={
+                    "daily_limit_minutes": quota_weekday,
+                    "schedule_7x48": {},
+                    "blocked_domains": parse_csv_list(blocked_domains),
+                    "blocked_apps": parse_csv_list(blocked_apps),
+                    "safesearch_enabled": True,
+                },
+            )
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/requests/{req_id}/decide")
+def decide_request(req_id: int, request: Request, decision: str = Form(...)):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    if decision in {"approved", "rejected"}:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            client.post(
+                f"/requests/{req_id}/decision",
+                json={
+                    "decision": decision,
+                    "extra_minutes": 15 if decision == "approved" else 0,
+                    "note": "Cập nhật từ Dashboard phụ huynh",
+                },
+            )
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/children/{child_id}/delete-data")
+def delete_data(child_id: int, request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    # Hiện tại server chưa có route xóa event logs riêng; giữ redirect an toàn để không lỗi
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.get("/child-view", response_class=HTMLResponse)
+def child_view(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    data = fetch_dashboard_data(user["email"])
+    return templates.TemplateResponse(
+        request=request,
+        name="child_view.html",
+        context={
+            "user": user,
+            "child": data["child"],
+            "total_minutes": data["total_minutes"],
+            "events": data["events"],
+            "logs": data["logs"],
+        },
+    )
