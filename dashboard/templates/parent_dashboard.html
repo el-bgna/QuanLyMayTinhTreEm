@@ -6,15 +6,18 @@
 <div class="grid">
   <div class="card">
     <div class="stat-label">Thời gian đã dùng</div>
-    <div class="stat-num">{{ total_minutes }} phút</div>
+    <div class="stat-num" id="used-time-text">{{ total_minutes }} phút</div>
+    <div class="hint-text" style="margin-top: 6px;">
+      Còn lại: <strong id="countdown-timer" style="color: #38bdf8;">--:--:--</strong>
+    </div>
   </div>
   <div class="card">
     <div class="stat-label">Số lần bị chặn</div>
-    <div class="stat-num">{{ blocked_count }}</div>
+    <div class="stat-num" id="blocked-count-text">{{ blocked_count }}</div>
   </div>
   <div class="card">
     <div class="stat-label">Hạn mức ngày thường</div>
-    <div class="stat-num">{{ child.daily_quota_weekday_min }} phút</div>
+    <div class="stat-num" id="quota-weekday-text">{{ child.daily_quota_weekday_min }} phút</div>
   </div>
   <div class="card">
     <div class="stat-label">Hạn mức cuối tuần</div>
@@ -59,7 +62,7 @@
           <th>Thao tác</th>
         </tr>
       </thead>
-      <tbody>
+      <tbody id="requests-tbody">
         {% for r in requests %}
         <tr>
           <td>{{ r.req_type }}</td>
@@ -100,7 +103,7 @@
           <th>Thời lượng (giây)</th>
         </tr>
       </thead>
-      <tbody>
+      <tbody id="events-tbody">
         {% for ev in events %}
         <tr>
           <td>{{ ev.ts.strftime("%d/%m %H:%M") }}</td>
@@ -129,7 +132,7 @@
           <th>Cũ → Mới</th>
         </tr>
       </thead>
-      <tbody>
+      <tbody id="logs-tbody">
         {% for log in logs %}
         <tr>
           <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
@@ -154,4 +157,153 @@
     <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
   </form>
 </div>
+
+<script>
+  (() => {
+    let usedSec = {{ used_seconds | default(0) }};
+    let remainingSec = {{ remaining_seconds | default(7200) }};
+    let isOnline = {{ "true" if is_online else "false" }};
+
+    const usedEl = document.getElementById("used-time-text");
+    const countdownEl = document.getElementById("countdown-timer");
+
+    function formatHMS(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const h = String(Math.floor(s / 3600)).padStart(2, "0");
+      const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+      const r = String(s % 60).padStart(2, "0");
+      return `${h}:${m}:${r}`;
+    }
+
+    function renderTimer() {
+      if (usedEl) {
+        usedEl.textContent = `${Math.floor(usedSec / 60)} phút`;
+      }
+      if (countdownEl) {
+        countdownEl.textContent = remainingSec > 0 ? formatHMS(remainingSec) : "Hết giờ (00:00:00)";
+        countdownEl.style.color = remainingSec <= 300 ? "#f87171" : "#38bdf8";
+      }
+    }
+
+    renderTimer();
+
+    setInterval(() => {
+      if (isOnline && remainingSec > 0) {
+        usedSec += 1;
+        remainingSec -= 1;
+        renderTimer();
+      }
+    }, 1000);
+
+    setInterval(async () => {
+      try {
+        const res = await fetch("/api/usage-status");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data.remaining_seconds === "number") {
+          usedSec = data.used_seconds;
+          remainingSec = data.remaining_seconds;
+          isOnline = Boolean(data.is_online);
+          renderTimer();
+        }
+      } catch (err) {}
+    }, 10000);
+  })();
+</script>
+
+<script>
+(function () {
+  var blockedEl = document.getElementById("blocked-count-text");
+  var quotaEl = document.getElementById("quota-weekday-text");
+  var reqBody = document.getElementById("requests-tbody");
+  var evBody = document.getElementById("events-tbody");
+  var logBody = document.getElementById("logs-tbody");
+
+function esc(val) {
+  return String(val == null ? "" : val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function paintRequests(items) {
+  if (!reqBody) return;
+  if (!items || !items.length) {
+    reqBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>';
+    return;
+  }
+  var html = "";
+  for (var i = 0; i < items.length; i++) {
+    var r = items[i];
+    var act = r.status === "pending"
+      ? '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+          '<input type="hidden" name="decision" value="approved" />' +
+          '<button type="submit" class="primary">Duyệt</button>' +
+        '</form> ' +
+        '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+          '<input type="hidden" name="decision" value="rejected" />' +
+          '<button type="submit">Từ chối</button>' +
+        '</form>'
+      : '<span class="hint-text">Đã xử lý</span>';
+    html += "<tr><td>" + esc(r.req_type) + "</td><td>" + esc(r.detail) +
+            '</td><td><span class="badge ' + esc(r.status) + '">' + esc(r.status) +
+            "</span></td><td>" + act + "</td></tr>";
+  }
+  reqBody.innerHTML = html;
+}
+
+function paintEvents(items) {
+  if (!evBody) return;
+  if (!items || !items.length) {
+    evBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>';
+    return;
+  }
+  var html = "";
+  for (var i = 0; i < items.length; i++) {
+    var ev = items[i];
+    html += "<tr><td>" + esc(ev.ts) + "</td><td>" + esc(ev.type) +
+            "</td><td>" + esc(ev.subject) + "</td><td>" + esc(ev.duration_sec) + "</td></tr>";
+  }
+  evBody.innerHTML = html;
+}
+
+function paintLogs(items) {
+  if (!logBody) return;
+  if (!items || !items.length) {
+    logBody.innerHTML = '<tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>';
+    return;
+  }
+  var html = "";
+  for (var i = 0; i < items.length; i++) {
+    var lg = items[i];
+    html += "<tr><td>" + esc(lg.created_at) + "</td><td>" + esc(lg.actor) +
+            "</td><td>" + esc(lg.ip_address) + "</td><td>" + esc(lg.field_changed) +
+            "</td><td>" + esc(lg.old_value) + " → " + esc(lg.new_value) + "</td></tr>";
+  }
+  logBody.innerHTML = html;
+}
+
+function refreshFeeds() {
+  fetch("/api/live-feeds")
+    .then(function (res) { return res.ok ? res.json() : null; })
+    .then(function (data) {
+      if (!data || data.error) return;
+      if (blockedEl && typeof data.blocked_count === "number") {
+        blockedEl.textContent = data.blocked_count;
+      }
+      if (quotaEl && typeof data.daily_limit_minutes === "number") {
+        quotaEl.textContent = data.daily_limit_minutes + " phút";
+      }
+      paintRequests(data.requests);
+      paintEvents(data.events);
+      paintLogs(data.logs);
+    })
+    .catch(function () {});
+}
+
+refreshFeeds();
+setInterval(refreshFeeds, 3000);
+})();
+</script>
 {% endblock %}

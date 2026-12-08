@@ -12,7 +12,7 @@ import httpx
 from passlib.context import CryptContext
 
 BASE_DIR = Path(__file__).resolve().parent
-SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8001")
+SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8000")
 
 app = FastAPI(title="Đồng hành cùng con — Dashboard")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -57,6 +57,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     devices: list[dict[str, Any]] = []
     raw_events: list[dict[str, Any]] = []
     raw_requests: list[dict[str, Any]] = []
+    raw_logs: list[dict[str, Any]] = []
     policy_data: dict[str, Any] | None = None
 
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
@@ -88,6 +89,13 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         except httpx.HTTPError:
             raw_requests = []
 
+        try:
+            r_log = client.get("/audit-logs", params={"limit": 50})
+            if r_log.status_code == 200:
+                raw_logs = r_log.json()
+        except httpx.HTTPError:
+            raw_logs = []
+
         if active_device_id:
             try:
                 r_pol = client.get(f"/policy/{active_device_id}")
@@ -118,6 +126,14 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             "duration_sec": dur,
         })
 
+    # Dự phòng bằng uptime_sec nếu danh sách events chưa có duration_sec
+    if total_sec == 0 and active_device:
+        total_sec = int(active_device.get("uptime_sec") or 0)
+
+    limit_seconds = daily_limit * 60
+    remaining_seconds = max(0, limit_seconds - total_sec)
+    is_online = bool(active_device and active_device.get("agent_status") in ("online", "running"))
+
     requests_view = [
         {
             "id": r.get("id"),
@@ -127,6 +143,25 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         }
         for r in raw_requests
     ]
+
+    logs_view = []
+    for item in raw_logs:
+        dt = parse_dt(item.get("created_at"))
+        detail = item.get("detail") or {}
+        action = item.get("action") or "update"
+        new_val = (
+            f"limit={detail.get('daily_limit_minutes')}m (v{detail.get('policy_version')})"
+            if "daily_limit_minutes" in detail
+            else f"+{detail.get('extra_minutes', 0)}m ({detail.get('note') or ''})"
+        )
+        logs_view.append({
+            "created_at": dt,
+            "actor": item.get("actor") or "parent1",
+            "ip_address": item.get("target") or "-",
+            "field_changed": action,
+            "old_value": "-",
+            "new_value": new_val,
+        })
 
     child = {
         "id": active_device.get("child_id", 1) if active_device else 1,
@@ -143,10 +178,13 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "child": child,
         "devices": devices,
         "total_minutes": total_sec // 60,
+        "used_seconds": total_sec,
+        "remaining_seconds": remaining_seconds,
+        "is_online": is_online,
         "blocked_count": blocked_count,
         "events": events,
         "requests": requests_view,
-        "logs": [],
+        "logs": logs_view,
     }
 
 
@@ -236,6 +274,54 @@ def logout(request: Request):
     return resp
 
 
+@app.get("/api/usage-status")
+def usage_status(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return {"error": "unauthorized"}
+    data = fetch_dashboard_data(user["email"])
+    return {
+        "used_seconds": data["used_seconds"],
+        "remaining_seconds": data["remaining_seconds"],
+        "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
+        "is_online": data["is_online"],
+    }
+
+
+@app.get("/api/live-feeds")
+def live_feeds(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return {"error": "unauthorized"}
+    data = fetch_dashboard_data(user["email"])
+    return {
+        "blocked_count": data["blocked_count"],
+        "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
+        "policy_version": data["child"]["policy_version"],
+        "requests": data["requests"],
+        "events": [
+            {
+                "ts": ev["ts"].strftime("%d/%m %H:%M"),
+                "type": ev["type"],
+                "subject": ev["subject"],
+                "duration_sec": ev["duration_sec"],
+            }
+            for ev in data["events"]
+        ],
+        "logs": [
+            {
+                "created_at": log["created_at"].strftime("%d/%m %H:%M"),
+                "actor": log["actor"],
+                "ip_address": log["ip_address"],
+                "field_changed": log["field_changed"],
+                "old_value": log["old_value"],
+                "new_value": log["new_value"],
+            }
+            for log in data["logs"]
+        ],
+    }
+
+
 @app.get("/dashboard", response_class=HTMLResponse)
 def parent_dashboard(request: Request):
     user = get_current_user(request)
@@ -300,7 +386,6 @@ def delete_data(child_id: int, request: Request):
     user = get_current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=302)
-    # Hiện tại server chưa có route xóa event logs riêng; giữ redirect an toàn để không lỗi
     return RedirectResponse("/dashboard", status_code=302)
 
 
@@ -317,6 +402,9 @@ def child_view(request: Request):
             "user": user,
             "child": data["child"],
             "total_minutes": data["total_minutes"],
+            "used_seconds": data["used_seconds"],
+            "remaining_seconds": data["remaining_seconds"],
+            "is_online": data["is_online"],
             "events": data["events"],
             "logs": data["logs"],
         },

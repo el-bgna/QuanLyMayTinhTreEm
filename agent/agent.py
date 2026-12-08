@@ -16,6 +16,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
 HOSTS_MARKER_START = "# >>> OGK-AGENT BLOCK START >>>"
 HOSTS_MARKER_END = "# <<< OGK-AGENT BLOCK END <<<"
+DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe", "notepad.exe"]
 
 
 def utcnow_iso() -> str:
@@ -140,15 +141,17 @@ def enforce_blocked_apps(blocked_apps: list[str]) -> list[str]:
     return killed
 
 
-def send_events(server_url: str, device_id: str, token: str, events: list[dict]) -> None:
+def send_events(server_url: str, device_id: str, token: str, events: list[dict]) -> bool:
     if not events:
-        return
+        return True
     url = f"{server_url.rstrip('/')}/events"
     try:
         res = api_request(url, method="POST", payload={"device_id": device_id, "events": events}, token=token)
         print(f"[agent] Da gui {res.get('accepted', 0)} su kien len server.")
+        return True
     except Exception as exc:
         print(f"[agent] Loi gui events: {exc}")
+        return False
 
 
 def send_access_request(
@@ -171,7 +174,7 @@ def send_access_request(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
-    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.52.74:8000"))
+    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
     parser.add_argument("--enroll-code", default="", help="Ma ghep doi 8 ky tu tao tu Server")
     parser.add_argument("--interval", type=int, default=15, help="Chu ky heartbeat (giay)")
     parser.add_argument("--request-time", type=int, default=0, help="Gui yeu cau xin them N phut roi thoat")
@@ -221,19 +224,22 @@ def main() -> None:
     start_mono = time.monotonic()
     last_tick = start_mono
     first_sync_done = False
+    last_lock_mono = 0.0
 
     while True:
         now_mono = time.monotonic()
-        elapsed = int(now_mono - last_tick)
+        elapsed = max(0, int(now_mono - last_tick))
         last_tick = now_mono
 
         if cfg.get("usage_date") != today_str():
             cfg["usage_date"] = today_str()
             cfg["used_seconds"] = 0
-        cfg["used_seconds"] = cfg.get("used_seconds", 0) + max(0, elapsed)
+        cfg["used_seconds"] = cfg.get("used_seconds", 0) + elapsed
 
         uptime_sec = int(now_mono - start_mono)
         current_ver = int(cfg.get("policy_version", 1))
+        pending_events: list[dict] = []
+        server_online = False
 
         try:
             hb = api_request(
@@ -247,6 +253,7 @@ def main() -> None:
                 },
                 token=token,
             )
+            server_online = True
             print(
                 f"[agent] Heartbeat OK | policy_v={current_ver} | "
                 f"used={cfg['used_seconds'] // 60}/{cfg['policy'].get('daily_limit_minutes', 120)}m"
@@ -268,7 +275,15 @@ def main() -> None:
         except Exception as exc:
             print(f"[agent] Mat ket noi server (chay che do offline): {exc}")
 
-        pending_events: list[dict] = []
+        if server_online and elapsed > 0:
+            pending_events.append({
+                "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
+                "event_type": "active_session",
+                "target": socket.gethostname() or "win11-client",
+                "occurred_at": utcnow_iso(),
+                "detail": {"duration_sec": elapsed},
+            })
+
         killed_apps = enforce_blocked_apps(cfg.get("policy", {}).get("blocked_apps", []))
         for app_name in killed_apps:
             print(f"[agent] Da chan ung dung cam: {app_name}")
@@ -283,14 +298,16 @@ def main() -> None:
         limit_sec = int(cfg.get("policy", {}).get("daily_limit_minutes", 120)) * 60
         if cfg["used_seconds"] >= limit_sec:
             print("[agent] Da het thoi gian su dung trong ngay!")
+            enforce_blocked_apps(DEFAULT_TIMEUP_APPS)
             pending_events.append({
-                "idempotency_key": f"quota-{today_str()}-{limit_sec}",
+                "idempotency_key": f"quota-{today_str()}-{limit_sec}-{cfg['used_seconds'] // 60}",
                 "event_type": "daily_limit_reached",
                 "target": "screen_lock",
                 "occurred_at": utcnow_iso(),
                 "detail": {"used_seconds": cfg["used_seconds"], "limit_seconds": limit_sec},
             })
-            if os.name == "nt":
+            if os.name == "nt" and (now_mono - last_lock_mono >= 10):
+                last_lock_mono = now_mono
                 subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
 
         send_events(server_url, device_id, token, pending_events)

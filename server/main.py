@@ -392,6 +392,25 @@ def list_events(device_id: str | None = None, limit: int = 100, db: Session = De
     ]
 
 
+@app.get("/audit-logs")
+def list_audit_logs(target: str | None = None, limit: int = 50, db: Session = Depends(get_db)):
+    query = db.query(models.AuditLog)
+    if target:
+        query = query.filter(models.AuditLog.target == target)
+    rows = query.order_by(models.AuditLog.id.desc()).limit(limit).all()
+    return [
+        {
+            "id": log.id,
+            "actor": log.actor,
+            "action": log.action,
+            "target": log.target,
+            "detail": json.loads(log.detail_json or "{}"),
+            "created_at": log.created_at.isoformat() if getattr(log, "created_at", None) else None,
+        }
+        for log in rows
+    ]
+
+
 @app.put("/policy/{device_id}")
 def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
