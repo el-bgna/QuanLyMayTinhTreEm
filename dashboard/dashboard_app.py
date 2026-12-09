@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import os
-import secrets
 from pathlib import Path
+import secrets
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
@@ -109,6 +109,13 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
     blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
 
+    important_types = {
+        "app_blocked",
+        "domain_blocked",
+        "daily_limit_reached",
+        "clock_tamper_detected",
+    }
+
     events = []
     total_sec = 0
     blocked_count = 0
@@ -116,23 +123,25 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         detail = e.get("detail") or {}
         dur = int(detail.get("duration_sec") or 0)
         total_sec += dur
-        ev_type = e.get("event_type") or "event"
+        ev_type = (e.get("event_type") or "event").strip()
         if "block" in ev_type:
             blocked_count += 1
-        events.append({
-            "ts": parse_dt(e.get("occurred_at")),
-            "type": ev_type,
-            "subject": e.get("target") or detail.get("subject") or "-",
-            "duration_sec": dur,
-        })
+        if ev_type != "active_session" or ev_type in important_types:
+            events.append({
+                "ts": parse_dt(e.get("occurred_at")),
+                "type": ev_type,
+                "subject": e.get("target") or detail.get("subject") or "-",
+                "duration_sec": dur,
+            })
 
-    # Dự phòng bằng uptime_sec nếu danh sách events chưa có duration_sec
     if total_sec == 0 and active_device:
         total_sec = int(active_device.get("uptime_sec") or 0)
 
     limit_seconds = daily_limit * 60
     remaining_seconds = max(0, limit_seconds - total_sec)
-    is_online = bool(active_device and active_device.get("agent_status") in ("online", "running"))
+    agent_status = active_device.get("agent_status") if active_device else ""
+    is_paused = agent_status == "paused"
+    is_online = bool(active_device and agent_status in ("online", "running", "paused"))
 
     requests_view = [
         {
@@ -181,6 +190,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "used_seconds": total_sec,
         "remaining_seconds": remaining_seconds,
         "is_online": is_online,
+        "is_paused": is_paused,
         "blocked_count": blocked_count,
         "events": events,
         "requests": requests_view,
@@ -285,6 +295,7 @@ def usage_status(request: Request):
         "remaining_seconds": data["remaining_seconds"],
         "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
         "is_online": data["is_online"],
+        "is_paused": data["is_paused"],
     }
 
 
@@ -298,6 +309,7 @@ def live_feeds(request: Request):
         "blocked_count": data["blocked_count"],
         "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
         "policy_version": data["child"]["policy_version"],
+        "is_paused": data["is_paused"],
         "requests": data["requests"],
         "events": [
             {
@@ -405,6 +417,7 @@ def child_view(request: Request):
             "used_seconds": data["used_seconds"],
             "remaining_seconds": data["remaining_seconds"],
             "is_online": data["is_online"],
+            "is_paused": data["is_paused"],
             "events": data["events"],
             "logs": data["logs"],
         },

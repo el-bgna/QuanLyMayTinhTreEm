@@ -111,6 +111,7 @@ class HeartbeatRequest(BaseModel):
     policy_version: int = 1
     uptime_sec: int = 0
     agent_status: str = "running"
+    is_idle: bool = False
 
 
 class EventItem(BaseModel):
@@ -245,7 +246,7 @@ def device_heartbeat(
     now = utcnow()
     device.last_seen = now
     device.uptime_sec = payload.uptime_sec
-    device.agent_status = payload.agent_status
+    device.agent_status = "paused" if payload.is_idle else payload.agent_status
     device.current_policy_version = payload.policy_version
 
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
@@ -257,6 +258,7 @@ def device_heartbeat(
         "server_time_utc": now.isoformat(),
         "latest_policy_version": latest_policy_version,
         "need_sync": payload.policy_version < latest_policy_version,
+        "is_idle": payload.is_idle,
         "pending_commands": [],
     }
 

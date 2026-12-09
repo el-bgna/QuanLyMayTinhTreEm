@@ -163,6 +163,7 @@
     let usedSec = {{ used_seconds | default(0) }};
     let remainingSec = {{ remaining_seconds | default(7200) }};
     let isOnline = {{ "true" if is_online else "false" }};
+    let isPaused = {{ "true" if is_paused else "false" }};
 
     const usedEl = document.getElementById("used-time-text");
     const countdownEl = document.getElementById("countdown-timer");
@@ -177,18 +178,28 @@
 
     function renderTimer() {
       if (usedEl) {
-        usedEl.textContent = `${Math.floor(usedSec / 60)} phút`;
+        usedEl.textContent = isPaused
+          ? `${Math.floor(usedSec / 60)} phút (đang tạm ngưng)`
+          : `${Math.floor(usedSec / 60)} phút`;
       }
       if (countdownEl) {
-        countdownEl.textContent = remainingSec > 0 ? formatHMS(remainingSec) : "Hết giờ (00:00:00)";
-        countdownEl.style.color = remainingSec <= 300 ? "#f87171" : "#38bdf8";
+        if (isPaused) {
+          countdownEl.textContent = `${formatHMS(remainingSec)} (đang tạm ngưng)`;
+          countdownEl.style.color = "#facc15";
+        } else if (remainingSec > 0) {
+          countdownEl.textContent = formatHMS(remainingSec);
+          countdownEl.style.color = remainingSec <= 300 ? "#f87171" : "#38bdf8";
+        } else {
+          countdownEl.textContent = "Hết giờ (00:00:00)";
+          countdownEl.style.color = "#f87171";
+        }
       }
     }
 
     renderTimer();
 
     setInterval(() => {
-      if (isOnline && remainingSec > 0) {
+      if (isOnline && !isPaused && remainingSec > 0) {
         usedSec += 1;
         remainingSec -= 1;
         renderTimer();
@@ -204,6 +215,7 @@
           usedSec = data.used_seconds;
           remainingSec = data.remaining_seconds;
           isOnline = Boolean(data.is_online);
+          isPaused = Boolean(data.is_paused);
           renderTimer();
         }
       } catch (err) {}
@@ -219,91 +231,93 @@
   var evBody = document.getElementById("events-tbody");
   var logBody = document.getElementById("logs-tbody");
 
-function esc(val) {
-  return String(val == null ? "" : val)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+  function esc(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
 
-function paintRequests(items) {
-  if (!reqBody) return;
-  if (!items || !items.length) {
-    reqBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>';
-    return;
+  function paintRequests(items) {
+    if (!reqBody) return;
+    if (!Array.isArray(items) || !items.length) {
+      reqBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < items.length; i++) {
+      var r = items[i];
+      var act = r.status === "pending"
+        ? '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+            '<input type="hidden" name="decision" value="approved" />' +
+            '<button type="submit" class="primary">Duyệt</button>' +
+          '</form> ' +
+          '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+            '<input type="hidden" name="decision" value="rejected" />' +
+            '<button type="submit">Từ chối</button>' +
+          '</form>'
+        : '<span class="hint-text">Đã xử lý</span>';
+      html += "<tr><td>" + esc(r.req_type) + "</td><td>" + esc(r.detail) +
+              '</td><td><span class="badge ' + esc(r.status) + '">' + esc(r.status) +
+              "</span></td><td>" + act + "</td></tr>";
+    }
+    reqBody.innerHTML = html;
   }
-  var html = "";
-  for (var i = 0; i < items.length; i++) {
-    var r = items[i];
-    var act = r.status === "pending"
-      ? '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
-          '<input type="hidden" name="decision" value="approved" />' +
-          '<button type="submit" class="primary">Duyệt</button>' +
-        '</form> ' +
-        '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
-          '<input type="hidden" name="decision" value="rejected" />' +
-          '<button type="submit">Từ chối</button>' +
-        '</form>'
-      : '<span class="hint-text">Đã xử lý</span>';
-    html += "<tr><td>" + esc(r.req_type) + "</td><td>" + esc(r.detail) +
-            '</td><td><span class="badge ' + esc(r.status) + '">' + esc(r.status) +
-            "</span></td><td>" + act + "</td></tr>";
-  }
-  reqBody.innerHTML = html;
-}
 
-function paintEvents(items) {
-  if (!evBody) return;
-  if (!items || !items.length) {
-    evBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>';
-    return;
+  function paintEvents(items) {
+    if (!evBody) return;
+    if (!Array.isArray(items) || !items.length) {
+      evBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < items.length; i++) {
+      var ev = items[i];
+      html += "<tr><td>" + esc(ev.ts) + "</td><td>" + esc(ev.type) +
+              "</td><td>" + esc(ev.subject) + "</td><td>" + esc(ev.duration_sec) + "</td></tr>";
+    }
+    evBody.innerHTML = html;
   }
-  var html = "";
-  for (var i = 0; i < items.length; i++) {
-    var ev = items[i];
-    html += "<tr><td>" + esc(ev.ts) + "</td><td>" + esc(ev.type) +
-            "</td><td>" + esc(ev.subject) + "</td><td>" + esc(ev.duration_sec) + "</td></tr>";
-  }
-  evBody.innerHTML = html;
-}
 
-function paintLogs(items) {
-  if (!logBody) return;
-  if (!items || !items.length) {
-    logBody.innerHTML = '<tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>';
-    return;
+  function paintLogs(items) {
+    if (!logBody) return;
+    if (!Array.isArray(items) || !items.length) {
+      logBody.innerHTML = '<tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < items.length; i++) {
+      var lg = items[i];
+      html += "<tr><td>" + esc(lg.created_at) + "</td><td>" + esc(lg.actor) +
+              "</td><td>" + esc(lg.ip_address) + "</td><td>" + esc(lg.field_changed) +
+              "</td><td>" + esc(lg.old_value) + " → " + esc(lg.new_value) + "</td></tr>";
+    }
+    logBody.innerHTML = html;
   }
-  var html = "";
-  for (var i = 0; i < items.length; i++) {
-    var lg = items[i];
-    html += "<tr><td>" + esc(lg.created_at) + "</td><td>" + esc(lg.actor) +
-            "</td><td>" + esc(lg.ip_address) + "</td><td>" + esc(lg.field_changed) +
-            "</td><td>" + esc(lg.old_value) + " → " + esc(lg.new_value) + "</td></tr>";
+
+  function refreshFeeds() {
+    fetch("/api/live-feeds", { cache: "no-store" })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!data || data.error) return;
+        if (blockedEl && typeof data.blocked_count === "number") {
+          blockedEl.textContent = data.blocked_count;
+        }
+        if (quotaEl && typeof data.daily_limit_minutes === "number") {
+          quotaEl.textContent = data.daily_limit_minutes + " phút";
+        }
+        paintRequests(data.requests);
+        paintEvents(data.events);
+        paintLogs(data.logs);
+      })
+      .catch(function (err) {
+        console.error("Lỗi làm mới live-feeds:", err);
+      });
   }
-  logBody.innerHTML = html;
-}
 
-function refreshFeeds() {
-  fetch("/api/live-feeds")
-    .then(function (res) { return res.ok ? res.json() : null; })
-    .then(function (data) {
-      if (!data || data.error) return;
-      if (blockedEl && typeof data.blocked_count === "number") {
-        blockedEl.textContent = data.blocked_count;
-      }
-      if (quotaEl && typeof data.daily_limit_minutes === "number") {
-        quotaEl.textContent = data.daily_limit_minutes + " phút";
-      }
-      paintRequests(data.requests);
-      paintEvents(data.events);
-      paintLogs(data.logs);
-    })
-    .catch(function () {});
-}
-
-refreshFeeds();
-setInterval(refreshFeeds, 3000);
+  refreshFeeds();
+  setInterval(refreshFeeds, 3000);
 })();
 </script>
 {% endblock %}

@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import json
 import os
@@ -17,6 +18,26 @@ HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
 HOSTS_MARKER_START = "# >>> OGK-AGENT BLOCK START >>>"
 HOSTS_MARKER_END = "# <<< OGK-AGENT BLOCK END <<<"
 DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe", "notepad.exe"]
+IDLE_LIMIT_SEC = 300.0
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def get_idle_seconds() -> float:
+    if os.name != "nt":
+        return 0.0
+    try:
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick_now = ctypes.windll.kernel32.GetTickCount64()
+        elapsed_ms = (tick_now - info.dwTime) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return 0.0
 
 
 def utcnow_iso() -> str:
@@ -223,6 +244,8 @@ def main() -> None:
     print(f"[agent] Bat dau chay cho {device_id} -> {server_url}")
     start_mono = time.monotonic()
     last_tick = start_mono
+    last_wall_ts = time.time()
+    last_server_utc: str | None = None
     first_sync_done = False
     last_lock_mono = 0.0
 
@@ -231,14 +254,35 @@ def main() -> None:
         elapsed = max(0, int(now_mono - last_tick))
         last_tick = now_mono
 
+        pending_events: list[dict] = []
+        now_wall = time.time()
+        clock_shifted_back = False
+        if now_wall < last_wall_ts - 5:
+            diff_sec = int(last_wall_ts - now_wall)
+            clock_shifted_back = True
+            print(f"[agent] Canh bao: Phat hien dong ho he thong bi lui ({diff_sec}s)!")
+            pending_events.append({
+                "idempotency_key": f"clock-tamper-{device_id}-{int(now_wall)}-{diff_sec}",
+                "event_type": "clock_tamper_detected",
+                "target": socket.gethostname() or "win11-client",
+                "occurred_at": utcnow_iso(),
+                "detail": {"shift_back_sec": diff_sec},
+            })
+        last_wall_ts = now_wall
+
         if cfg.get("usage_date") != today_str():
             cfg["usage_date"] = today_str()
             cfg["used_seconds"] = 0
-        cfg["used_seconds"] = cfg.get("used_seconds", 0) + elapsed
+
+        idle_sec = get_idle_seconds()
+        is_idle = idle_sec > IDLE_LIMIT_SEC
+        if not is_idle:
+            cfg["used_seconds"] = cfg.get("used_seconds", 0) + elapsed
+        else:
+            print(f"[agent] Dang nhan roi (idle={int(idle_sec)}s > {int(IDLE_LIMIT_SEC)}s), tam dung cong gio.")
 
         uptime_sec = int(now_mono - start_mono)
         current_ver = int(cfg.get("policy_version", 1))
-        pending_events: list[dict] = []
         server_online = False
 
         try:
@@ -250,10 +294,17 @@ def main() -> None:
                     "policy_version": current_ver,
                     "uptime_sec": uptime_sec,
                     "agent_status": "running",
+                    "is_idle": is_idle,
                 },
                 token=token,
             )
             server_online = True
+            server_time_utc = hb.get("server_time_utc")
+            if server_time_utc and last_server_utc and server_time_utc < last_server_utc:
+                print("[agent] Canh bao: Thoi gian server lui so voi lan heartbeat truoc.")
+            if server_time_utc:
+                last_server_utc = server_time_utc
+
             print(
                 f"[agent] Heartbeat OK | policy_v={current_ver} | "
                 f"used={cfg['used_seconds'] // 60}/{cfg['policy'].get('daily_limit_minutes', 120)}m"
@@ -275,7 +326,7 @@ def main() -> None:
         except Exception as exc:
             print(f"[agent] Mat ket noi server (chay che do offline): {exc}")
 
-        if server_online and elapsed > 0:
+        if server_online and elapsed > 0 and not is_idle and not clock_shifted_back:
             pending_events.append({
                 "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
                 "event_type": "active_session",
