@@ -164,6 +164,10 @@
     let remainingSec = {{ remaining_seconds | default(7200) }};
     let isOnline = {{ "true" if is_online else "false" }};
     let isPaused = {{ "true" if is_paused else "false" }};
+    let lastSyncedAt = Date.now();
+    let justReconnectedAt = 0;
+    const ACTIVE_SYNC_WINDOW_MS = 1500;
+    const STALE_MS = 2500;
 
     const usedEl = document.getElementById("used-time-text");
     const countdownEl = document.getElementById("countdown-timer");
@@ -176,14 +180,34 @@
       return `${h}:${m}:${r}`;
     }
 
+    function isConnectionFresh() {
+      return isOnline && ((Date.now() - lastSyncedAt) <= STALE_MS);
+    }
+
+    function canCountNow() {
+      if (Date.now() - justReconnectedAt < 2000) return false;
+      const syncFresh = (Date.now() - lastSyncedAt) <= ACTIVE_SYNC_WINDOW_MS;
+      return isOnline && syncFresh && !isPaused && remainingSec > 0;
+    }
+
     function renderTimer() {
+      const onlineNow = isConnectionFresh();
+
       if (usedEl) {
-        usedEl.textContent = isPaused
-          ? `${Math.floor(usedSec / 60)} phút (đang tạm ngưng)`
-          : `${Math.floor(usedSec / 60)} phút`;
+        if (!onlineNow) {
+          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (máy đang offline)`;
+        } else if (isPaused) {
+          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (đang tạm ngưng)`;
+        } else {
+          usedEl.textContent = `${Math.floor(usedSec / 60)} phút`;
+        }
       }
+
       if (countdownEl) {
-        if (isPaused) {
+        if (!onlineNow) {
+          countdownEl.textContent = `${formatHMS(remainingSec)} (máy đang offline)`;
+          countdownEl.style.color = "#94a3b8";
+        } else if (isPaused) {
           countdownEl.textContent = `${formatHMS(remainingSec)} (đang tạm ngưng)`;
           countdownEl.style.color = "#facc15";
         } else if (remainingSec > 0) {
@@ -196,30 +220,84 @@
       }
     }
 
+    window.applyServerTimerState = function (data) {
+      if (!data) return;
+      const wasFresh = isConnectionFresh();
+      const nextOnline = typeof data.is_online === "boolean" ? data.is_online : isOnline;
+      const nextPaused = typeof data.is_paused === "boolean" ? data.is_paused : isPaused;
+
+      isOnline = nextOnline;
+      isPaused = nextPaused;
+
+      if (nextOnline) {
+        lastSyncedAt = Date.now();
+      }
+
+      if (!nextOnline || nextPaused) {
+        if (typeof data.used_seconds === "number" && data.used_seconds > 0) {
+          usedSec = Math.max(usedSec, data.used_seconds);
+        }
+        if (typeof data.remaining_seconds === "number" && usedSec > 0) {
+          remainingSec = Math.min(remainingSec, data.remaining_seconds);
+        }
+        renderTimer();
+        return;
+      }
+
+      if (!wasFresh && nextOnline) {
+        justReconnectedAt = Date.now();
+        if (typeof data.used_seconds === "number" && data.used_seconds >= 0) {
+          usedSec = data.used_seconds;
+        }
+        if (typeof data.remaining_seconds === "number" && data.remaining_seconds >= 0) {
+          remainingSec = data.remaining_seconds;
+        }
+        renderTimer();
+        return;
+      }
+
+      if (typeof data.used_seconds === "number" && data.used_seconds >= 0) {
+        if (Math.abs(data.used_seconds - usedSec) > 2) {
+          usedSec = data.used_seconds;
+        }
+      }
+      if (typeof data.remaining_seconds === "number" && data.remaining_seconds >= 0) {
+        if (Math.abs(data.remaining_seconds - remainingSec) > 2) {
+          remainingSec = data.remaining_seconds;
+        }
+      }
+      renderTimer();
+    };
+
     renderTimer();
 
     setInterval(() => {
-      if (isOnline && !isPaused && remainingSec > 0) {
+      if (canCountNow()) {
         usedSec += 1;
         remainingSec -= 1;
-        renderTimer();
       }
+      renderTimer();
     }, 1000);
 
-    setInterval(async () => {
+    async function pollUsage() {
       try {
-        const res = await fetch("/api/usage-status");
-        if (!res.ok) return;
-        const data = await res.json();
-        if (typeof data.remaining_seconds === "number") {
-          usedSec = data.used_seconds;
-          remainingSec = data.remaining_seconds;
-          isOnline = Boolean(data.is_online);
-          isPaused = Boolean(data.is_paused);
+        const res = await fetch("/api/usage-status", { cache: "no-store" });
+        if (!res.ok) {
+          isOnline = false;
           renderTimer();
+          return;
         }
-      } catch (err) {}
-    }, 10000);
+        const data = await res.json();
+        if (!data || data.error) return;
+        window.applyServerTimerState(data);
+      } catch (err) {
+        isOnline = false;
+        renderTimer();
+      }
+    }
+
+    pollUsage();
+    setInterval(pollUsage, 1000);
   })();
 </script>
 
@@ -233,10 +311,10 @@
 
   function esc(val) {
     return String(val == null ? "" : val)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/&/g, "&")
+      .replace(/</g, "<")
+      .replace(/>/g, ">")
+      .replace(/"/g, """);
   }
 
   function paintRequests(items) {
@@ -301,6 +379,9 @@
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
         if (!data || data.error) return;
+        if (typeof window.applyServerTimerState === "function") {
+          window.applyServerTimerState(data);
+        }
         if (blockedEl && typeof data.blocked_count === "number") {
           blockedEl.textContent = data.blocked_count;
         }

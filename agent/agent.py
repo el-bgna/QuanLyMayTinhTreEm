@@ -168,7 +168,10 @@ def send_events(server_url: str, device_id: str, token: str, events: list[dict])
     url = f"{server_url.rstrip('/')}/events"
     try:
         res = api_request(url, method="POST", payload={"device_id": device_id, "events": events}, token=token)
-        print(f"[agent] Da gui {res.get('accepted', 0)} su kien len server.")
+        print(
+            f"[agent] Da gui {res.get('accepted', 0)} su kien moi, "
+            f"chong trung {res.get('deduplicated', 0)} su kien."
+        )
         return True
     except Exception as exc:
         print(f"[agent] Loi gui events: {exc}")
@@ -197,7 +200,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
     parser.add_argument("--enroll-code", default="", help="Ma ghep doi 8 ky tu tao tu Server")
-    parser.add_argument("--interval", type=int, default=15, help="Chu ky heartbeat (giay)")
+    parser.add_argument("--interval", type=int, default=3, help="Chu ky heartbeat (giay)")
     parser.add_argument("--request-time", type=int, default=0, help="Gui yeu cau xin them N phut roi thoat")
     parser.add_argument("--reason", default="Em can them thoi gian hoan thanh bai tap", help="Ly do gui yeu cau")
     args = parser.parse_args()
@@ -222,10 +225,12 @@ def main() -> None:
             },
             "usage_date": today_str(),
             "used_seconds": 0,
+            "offline_queue": [],
         }
         save_config(cfg)
         print(f"[agent] Enroll thanh cong! device_id={cfg['device_id']} | be={cfg['child_name']}")
 
+    cfg.setdefault("offline_queue", [])
     device_id = cfg["device_id"]
     token = cfg["device_token"]
 
@@ -242,8 +247,7 @@ def main() -> None:
         return
 
     print(f"[agent] Bat dau chay cho {device_id} -> {server_url}")
-    start_mono = time.monotonic()
-    last_tick = start_mono
+    last_tick = time.monotonic()
     last_wall_ts = time.time()
     last_server_utc: str | None = None
     first_sync_done = False
@@ -254,14 +258,14 @@ def main() -> None:
         elapsed = max(0, int(now_mono - last_tick))
         last_tick = now_mono
 
-        pending_events: list[dict] = []
+        new_events: list[dict] = []
         now_wall = time.time()
         clock_shifted_back = False
         if now_wall < last_wall_ts - 5:
             diff_sec = int(last_wall_ts - now_wall)
             clock_shifted_back = True
             print(f"[agent] Canh bao: Phat hien dong ho he thong bi lui ({diff_sec}s)!")
-            pending_events.append({
+            new_events.append({
                 "idempotency_key": f"clock-tamper-{device_id}-{int(now_wall)}-{diff_sec}",
                 "event_type": "clock_tamper_detected",
                 "target": socket.gethostname() or "win11-client",
@@ -276,12 +280,11 @@ def main() -> None:
 
         idle_sec = get_idle_seconds()
         is_idle = idle_sec > IDLE_LIMIT_SEC
-        if not is_idle:
+        if not is_idle and not clock_shifted_back:
             cfg["used_seconds"] = cfg.get("used_seconds", 0) + elapsed
-        else:
+        elif is_idle:
             print(f"[agent] Dang nhan roi (idle={int(idle_sec)}s > {int(IDLE_LIMIT_SEC)}s), tam dung cong gio.")
 
-        uptime_sec = int(now_mono - start_mono)
         current_ver = int(cfg.get("policy_version", 1))
         server_online = False
 
@@ -292,7 +295,7 @@ def main() -> None:
                 payload={
                     "device_id": device_id,
                     "policy_version": current_ver,
-                    "uptime_sec": uptime_sec,
+                    "uptime_sec": int(cfg.get("used_seconds", 0)),
                     "agent_status": "running",
                     "is_idle": is_idle,
                 },
@@ -327,7 +330,7 @@ def main() -> None:
             print(f"[agent] Mat ket noi server (chay che do offline): {exc}")
 
         if server_online and elapsed > 0 and not is_idle and not clock_shifted_back:
-            pending_events.append({
+            new_events.append({
                 "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
                 "event_type": "active_session",
                 "target": socket.gethostname() or "win11-client",
@@ -338,8 +341,8 @@ def main() -> None:
         killed_apps = enforce_blocked_apps(cfg.get("policy", {}).get("blocked_apps", []))
         for app_name in killed_apps:
             print(f"[agent] Da chan ung dung cam: {app_name}")
-            pending_events.append({
-                "idempotency_key": str(uuid.uuid4()),
+            new_events.append({
+                "idempotency_key": f"appblock-{device_id}-{app_name}-{int(now_wall)}",
                 "event_type": "app_blocked",
                 "target": app_name,
                 "occurred_at": utcnow_iso(),
@@ -350,7 +353,7 @@ def main() -> None:
         if cfg["used_seconds"] >= limit_sec:
             print("[agent] Da het thoi gian su dung trong ngay!")
             enforce_blocked_apps(DEFAULT_TIMEUP_APPS)
-            pending_events.append({
+            new_events.append({
                 "idempotency_key": f"quota-{today_str()}-{limit_sec}-{cfg['used_seconds'] // 60}",
                 "event_type": "daily_limit_reached",
                 "target": "screen_lock",
@@ -361,9 +364,14 @@ def main() -> None:
                 last_lock_mono = now_mono
                 subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
 
-        send_events(server_url, device_id, token, pending_events)
+        if new_events:
+            cfg["offline_queue"].extend(new_events)
+
+        if cfg["offline_queue"] and send_events(server_url, device_id, token, cfg["offline_queue"]):
+            cfg["offline_queue"] = []
+
         save_config(cfg)
-        time.sleep(max(5, args.interval))
+        time.sleep(max(2, args.interval))
 
 
 if __name__ == "__main__":

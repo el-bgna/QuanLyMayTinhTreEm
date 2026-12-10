@@ -20,7 +20,6 @@ templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
 pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
 
-# Tạm giữ tài khoản phụ huynh phía dashboard cho tới khi server có route /auth/* riêng
 USERS: dict[str, dict[str, Any]] = {
     "parent@example.com": {
         "id": 1,
@@ -30,7 +29,7 @@ USERS: dict[str, dict[str, Any]] = {
     }
 }
 SESSIONS: dict[str, str] = {}
-SELECTED_DEVICE: dict[str, str] = {}  # user_email -> device_id
+SELECTED_DEVICE: dict[str, str] = {}
 
 
 def get_current_user(request: Request) -> dict[str, Any] | None:
@@ -75,7 +74,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             SELECTED_DEVICE[user_email] = active_device_id
 
         try:
-            r_ev = client.get("/events", params={"device_id": active_device_id, "limit": 100})
+            r_ev = client.get("/events", params={"device_id": active_device_id, "limit": 200})
             if r_ev.status_code == 200:
                 raw_events = r_ev.json()
         except httpx.HTTPError:
@@ -117,12 +116,10 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     }
 
     events = []
-    total_sec = 0
     blocked_count = 0
     for e in raw_events:
         detail = e.get("detail") or {}
         dur = int(detail.get("duration_sec") or 0)
-        total_sec += dur
         ev_type = (e.get("event_type") or "event").strip()
         if "block" in ev_type:
             blocked_count += 1
@@ -134,14 +131,19 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
                 "duration_sec": dur,
             })
 
-    if total_sec == 0 and active_device:
-        total_sec = int(active_device.get("uptime_sec") or 0)
-
+    # agent.py gửi used_seconds tích lũy qua trường uptime_sec ở /heartbeat
+    total_sec = max(0, int(active_device.get("uptime_sec") or 0)) if active_device else 0
     limit_seconds = daily_limit * 60
     remaining_seconds = max(0, limit_seconds - total_sec)
+
+    now_utc = datetime.now(timezone.utc)
+    last_seen_dt = parse_dt(active_device.get("last_seen")) if active_device and active_device.get("last_seen") else None
+    if last_seen_dt is not None and last_seen_dt.tzinfo is None:
+        last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 6)
     agent_status = active_device.get("agent_status") if active_device else ""
-    is_paused = agent_status == "paused"
-    is_online = bool(active_device and agent_status in ("online", "running", "paused"))
+    is_paused = bool(active_device and is_fresh and agent_status == "paused")
+    is_online = bool(active_device and is_fresh and agent_status in ("online", "running", "paused"))
 
     requests_view = [
         {
@@ -309,7 +311,10 @@ def live_feeds(request: Request):
         "blocked_count": data["blocked_count"],
         "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
         "policy_version": data["child"]["policy_version"],
+        "is_online": data["is_online"],
         "is_paused": data["is_paused"],
+        "used_seconds": data["used_seconds"],
+        "remaining_seconds": data["remaining_seconds"],
         "requests": data["requests"],
         "events": [
             {
