@@ -225,12 +225,26 @@ def main() -> None:
             },
             "usage_date": today_str(),
             "used_seconds": 0,
+            "usage_by_date": {},
             "offline_queue": [],
         }
         save_config(cfg)
         print(f"[agent] Enroll thanh cong! device_id={cfg['device_id']} | be={cfg['child_name']}")
 
     cfg.setdefault("offline_queue", [])
+    cfg.setdefault("usage_by_date", {})
+    if not isinstance(cfg["usage_by_date"], dict):
+        cfg["usage_by_date"] = {}
+
+    current_day = today_str()
+    if cfg.get("usage_date") and "used_seconds" in cfg:
+        prev_saved_day = str(cfg["usage_date"])
+        cfg["usage_by_date"][prev_saved_day] = max(
+            int(cfg["usage_by_date"].get(prev_saved_day, 0)),
+            int(cfg.get("used_seconds", 0)),
+        )
+    cfg["usage_date"] = current_day
+    cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, 0))
     device_id = cfg["device_id"]
     token = cfg["device_token"]
 
@@ -274,14 +288,31 @@ def main() -> None:
             })
         last_wall_ts = now_wall
 
-        if cfg.get("usage_date") != today_str():
-            cfg["usage_date"] = today_str()
-            cfg["used_seconds"] = 0
+        today_key = today_str()
+        prev_day = cfg.get("usage_date")
+        if prev_day and str(prev_day) != today_key:
+            prev_day_str = str(prev_day)
+            cfg["usage_by_date"][prev_day_str] = max(
+                int(cfg["usage_by_date"].get(prev_day_str, 0)),
+                int(cfg.get("used_seconds", 0)),
+            )
+        cfg["usage_date"] = today_key
+        restored_sec = max(
+            int(cfg["usage_by_date"].get(today_key, 0)),
+            int(cfg.get("used_seconds", 0)) if str(prev_day or today_key) == today_key else 0,
+        )
+        cfg["usage_by_date"][today_key] = restored_sec
+        cfg["used_seconds"] = restored_sec
 
         idle_sec = get_idle_seconds()
         is_idle = idle_sec > IDLE_LIMIT_SEC
         if not is_idle and not clock_shifted_back:
-            cfg["used_seconds"] = cfg.get("used_seconds", 0) + elapsed
+            updated_sec = (
+                max(int(cfg.get("used_seconds", 0)), int(cfg["usage_by_date"].get(today_key, 0)))
+                + elapsed
+            )
+            cfg["used_seconds"] = updated_sec
+            cfg["usage_by_date"][today_key] = updated_sec
         elif is_idle:
             print(f"[agent] Dang nhan roi (idle={int(idle_sec)}s > {int(IDLE_LIMIT_SEC)}s), tam dung cong gio.")
 

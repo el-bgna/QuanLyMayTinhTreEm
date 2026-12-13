@@ -30,6 +30,7 @@ USERS: dict[str, dict[str, Any]] = {
 }
 SESSIONS: dict[str, str] = {}
 SELECTED_DEVICE: dict[str, str] = {}
+QUOTA_BY_DEVICE: dict[str, dict[str, int]] = {}
 
 
 def get_current_user(request: Request) -> dict[str, Any] | None:
@@ -52,6 +53,15 @@ def parse_dt(val: str | None) -> datetime:
         return datetime.now(timezone.utc)
 
 
+def get_active_quota(child_data: dict[str, Any]) -> int:
+    is_weekend = datetime.now().weekday() >= 5
+    return (
+        int(child_data["daily_quota_weekend_min"])
+        if is_weekend
+        else int(child_data["daily_quota_weekday_min"])
+    )
+
+
 def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     devices: list[dict[str, Any]] = []
     raw_events: list[dict[str, Any]] = []
@@ -69,7 +79,11 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
 
         selected_id = SELECTED_DEVICE.get(user_email)
         device_ids = [d["device_id"] for d in devices if d.get("device_id")]
-        active_device_id = selected_id if selected_id in device_ids else (device_ids[0] if device_ids else None)
+        active_device_id = (
+            selected_id
+            if selected_id in device_ids
+            else (device_ids[0] if device_ids else None)
+        )
         if active_device_id:
             SELECTED_DEVICE[user_email] = active_device_id
 
@@ -84,7 +98,11 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             r_req = client.get("/requests")
             if r_req.status_code == 200:
                 all_req = r_req.json()
-                raw_requests = [x for x in all_req if not active_device_id or x.get("device_id") == active_device_id]
+                raw_requests = [
+                    x
+                    for x in all_req
+                    if not active_device_id or x.get("device_id") == active_device_id
+                ]
         except httpx.HTTPError:
             raw_requests = []
 
@@ -103,8 +121,30 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             except httpx.HTTPError:
                 policy_data = None
 
-    active_device = next((d for d in devices if d.get("device_id") == active_device_id), None)
-    daily_limit = policy_data["daily_limit_minutes"] if policy_data else 120
+    active_device = next(
+        (d for d in devices if d.get("device_id") == active_device_id), None
+    )
+    server_daily_limit = (
+        int(policy_data["daily_limit_minutes"])
+        if policy_data and policy_data.get("daily_limit_minutes") is not None
+        else 120
+    )
+    saved_quota = QUOTA_BY_DEVICE.get(active_device_id or "", {})
+
+    weekday_limit = int(
+        policy_data.get("weekday_limit_minutes")
+        if policy_data and policy_data.get("weekday_limit_minutes") is not None
+        else saved_quota.get("weekday", server_daily_limit)
+    )
+    weekend_limit = int(
+        policy_data.get("weekend_limit_minutes")
+        if policy_data and policy_data.get("weekend_limit_minutes") is not None
+        else saved_quota.get("weekend", server_daily_limit)
+    )
+
+    is_weekend_now = datetime.now().weekday() >= 5
+    effective_daily_limit = weekend_limit if is_weekend_now else weekday_limit
+
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
     blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
 
@@ -124,26 +164,34 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         if "block" in ev_type:
             blocked_count += 1
         if ev_type != "active_session" or ev_type in important_types:
-            events.append({
-                "ts": parse_dt(e.get("occurred_at")),
-                "type": ev_type,
-                "subject": e.get("target") or detail.get("subject") or "-",
-                "duration_sec": dur,
-            })
+            events.append(
+                {
+                    "ts": parse_dt(e.get("occurred_at")),
+                    "type": ev_type,
+                    "subject": e.get("target") or detail.get("subject") or "-",
+                    "duration_sec": dur,
+                }
+            )
 
     # agent.py gửi used_seconds tích lũy qua trường uptime_sec ở /heartbeat
     total_sec = max(0, int(active_device.get("uptime_sec") or 0)) if active_device else 0
-    limit_seconds = daily_limit * 60
+    limit_seconds = effective_daily_limit * 60
     remaining_seconds = max(0, limit_seconds - total_sec)
 
     now_utc = datetime.now(timezone.utc)
-    last_seen_dt = parse_dt(active_device.get("last_seen")) if active_device and active_device.get("last_seen") else None
+    last_seen_dt = (
+        parse_dt(active_device.get("last_seen"))
+        if active_device and active_device.get("last_seen")
+        else None
+    )
     if last_seen_dt is not None and last_seen_dt.tzinfo is None:
         last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
     is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 6)
     agent_status = active_device.get("agent_status") if active_device else ""
     is_paused = bool(active_device and is_fresh and agent_status == "paused")
-    is_online = bool(active_device and is_fresh and agent_status in ("online", "running", "paused"))
+    is_online = bool(
+        active_device and is_fresh and agent_status in ("online", "running", "paused")
+    )
 
     requests_view = [
         {
@@ -165,22 +213,28 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             if "daily_limit_minutes" in detail
             else f"+{detail.get('extra_minutes', 0)}m ({detail.get('note') or ''})"
         )
-        logs_view.append({
-            "created_at": dt,
-            "actor": item.get("actor") or "parent1",
-            "ip_address": item.get("target") or "-",
-            "field_changed": action,
-            "old_value": "-",
-            "new_value": new_val,
-        })
+        logs_view.append(
+            {
+                "created_at": dt,
+                "actor": item.get("actor") or "parent1",
+                "ip_address": item.get("target") or "-",
+                "field_changed": action,
+                "old_value": "-",
+                "new_value": new_val,
+            }
+        )
 
     child = {
         "id": active_device.get("child_id", 1) if active_device else 1,
         "device_id": active_device_id,
-        "name": f"Thiết bị {active_device['hostname']}" if active_device else "Chưa ghép đôi thiết bị",
+        "name": (
+            f"Thiết bị {active_device['hostname']}"
+            if active_device
+            else "Chưa ghép đôi thiết bị"
+        ),
         "policy_version": policy_data.get("policy_version", 1) if policy_data else 1,
-        "daily_quota_weekday_min": daily_limit,
-        "daily_quota_weekend_min": daily_limit,
+        "daily_quota_weekday_min": weekday_limit,
+        "daily_quota_weekend_min": weekend_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
     }
@@ -209,7 +263,9 @@ def index(request: Request):
 
 @app.get("/signup", response_class=HTMLResponse)
 def signup_page(request: Request):
-    return templates.TemplateResponse(request=request, name="signup.html", context={"user": None, "error": None})
+    return templates.TemplateResponse(
+        request=request, name="signup.html", context={"user": None, "error": None}
+    )
 
 
 @app.post("/signup")
@@ -223,23 +279,31 @@ def signup(
     clean_email = email.strip().lower()
     if clean_email in USERS:
         return templates.TemplateResponse(
-            request=request, name="signup.html",
-            context={"user": None, "error": "Email này đã được đăng ký."}, status_code=400,
+            request=request,
+            name="signup.html",
+            context={"user": None, "error": "Email này đã được đăng ký."},
+            status_code=400,
         )
     if len(password) < 10:
         return templates.TemplateResponse(
-            request=request, name="signup.html",
-            context={"user": None, "error": "Mật khẩu phải có ít nhất 10 ký tự."}, status_code=400,
+            request=request,
+            name="signup.html",
+            context={"user": None, "error": "Mật khẩu phải có ít nhất 10 ký tự."},
+            status_code=400,
         )
     if password != confirm_password:
         return templates.TemplateResponse(
-            request=request, name="signup.html",
-            context={"user": None, "error": "Mật khẩu nhập lại không khớp."}, status_code=400,
+            request=request,
+            name="signup.html",
+            context={"user": None, "error": "Mật khẩu nhập lại không khớp."},
+            status_code=400,
         )
     if not child_name.strip():
         return templates.TemplateResponse(
-            request=request, name="signup.html",
-            context={"user": None, "error": "Vui lòng nhập tên của bé."}, status_code=400,
+            request=request,
+            name="signup.html",
+            context={"user": None, "error": "Vui lòng nhập tên của bé."},
+            status_code=400,
         )
 
     USERS[clean_email] = {
@@ -251,13 +315,17 @@ def signup(
     token = secrets.token_urlsafe(24)
     SESSIONS[token] = clean_email
     resp = RedirectResponse("/dashboard", status_code=302)
-    resp.set_cookie("ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600)
+    resp.set_cookie(
+        "ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600
+    )
     return resp
 
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
-    return templates.TemplateResponse(request=request, name="login.html", context={"user": None, "error": None})
+    return templates.TemplateResponse(
+        request=request, name="login.html", context={"user": None, "error": None}
+    )
 
 
 @app.post("/login")
@@ -266,13 +334,17 @@ def login(request: Request, email: str = Form(...), password: str = Form(...)):
     user = USERS.get(clean_email)
     if not user or not pwd_context.verify(password, user["password_hash"]):
         return templates.TemplateResponse(
-            request=request, name="login.html",
-            context={"user": None, "error": "Email hoặc mật khẩu không đúng."}, status_code=401,
+            request=request,
+            name="login.html",
+            context={"user": None, "error": "Email hoặc mật khẩu không đúng."},
+            status_code=401,
         )
     token = secrets.token_urlsafe(24)
     SESSIONS[token] = clean_email
     resp = RedirectResponse("/dashboard", status_code=302)
-    resp.set_cookie("ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600)
+    resp.set_cookie(
+        "ogk_dash_session", token, httponly=True, samesite="lax", max_age=12 * 3600
+    )
     return resp
 
 
@@ -295,7 +367,7 @@ def usage_status(request: Request):
     return {
         "used_seconds": data["used_seconds"],
         "remaining_seconds": data["remaining_seconds"],
-        "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
+        "daily_limit_minutes": get_active_quota(data["child"]),
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
     }
@@ -309,7 +381,7 @@ def live_feeds(request: Request):
     data = fetch_dashboard_data(user["email"])
     return {
         "blocked_count": data["blocked_count"],
-        "daily_limit_minutes": data["child"]["daily_quota_weekday_min"],
+        "daily_limit_minutes": get_active_quota(data["child"]),
         "policy_version": data["child"]["policy_version"],
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
@@ -366,11 +438,22 @@ def update_policy(
         return RedirectResponse("/login", status_code=302)
     device_id = SELECTED_DEVICE.get(user["email"])
     if device_id:
+        QUOTA_BY_DEVICE[device_id] = {
+            "weekday": max(0, int(quota_weekday)),
+            "weekend": max(0, int(quota_weekend)),
+        }
+        effective_limit = (
+            QUOTA_BY_DEVICE[device_id]["weekend"]
+            if datetime.now().weekday() >= 5
+            else QUOTA_BY_DEVICE[device_id]["weekday"]
+        )
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
             client.put(
                 f"/policy/{device_id}",
                 json={
-                    "daily_limit_minutes": quota_weekday,
+                    "daily_limit_minutes": effective_limit,
+                    "weekday_limit_minutes": QUOTA_BY_DEVICE[device_id]["weekday"],
+                    "weekend_limit_minutes": QUOTA_BY_DEVICE[device_id]["weekend"],
                     "schedule_7x48": {},
                     "blocked_domains": parse_csv_list(blocked_domains),
                     "blocked_apps": parse_csv_list(blocked_apps),
