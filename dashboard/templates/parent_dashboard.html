@@ -311,10 +311,10 @@
 
   function esc(val) {
     return String(val == null ? "" : val)
-      .replace(/&/g, "&")
-      .replace(/</g, "<")
-      .replace(/>/g, ">")
-      .replace(/"/g, """);
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function paintRequests(items) {
@@ -398,7 +398,7 @@
   }
 
   refreshFeeds();
-  setInterval(refreshFeeds, 3000);
+  setInterval(refreshFeeds, 1500);
 })();
 </script>
 {% endblock %}

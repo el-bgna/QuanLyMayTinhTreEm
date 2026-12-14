@@ -61,6 +61,26 @@ def get_active_quota(child_data: dict[str, Any]) -> int:
         else int(child_data["daily_quota_weekday_min"])
     )
 
+def _format_minutes_label(minutes: int) -> str:
+    m = max(0, int(minutes))
+    if m == 60:
+        return "1 tiếng"
+    if m == 120:
+        return "2 tiếng"
+    if m > 60 and m % 60 == 0:
+        return f"{m // 60} tiếng"
+    return f"{m} phút"
+
+
+def _extract_minutes_from_target(target: str | None) -> int:
+    if not target:
+        return 15
+    cleaned = target.strip().lower().lstrip("+")
+    if cleaned.endswith("m") and cleaned[:-1].isdigit():
+        return max(1, int(cleaned[:-1]))
+    if cleaned.endswith("h") and cleaned[:-1].isdigit():
+        return max(1, int(cleaned[:-1]) * 60)
+    return 15
 
 def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     devices: list[dict[str, Any]] = []
@@ -130,19 +150,30 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         else 120
     )
     saved_quota = QUOTA_BY_DEVICE.get(active_device_id or "", {})
-
-    weekday_limit = int(
-        policy_data.get("weekday_limit_minutes")
-        if policy_data and policy_data.get("weekday_limit_minutes") is not None
-        else saved_quota.get("weekday", server_daily_limit)
-    )
-    weekend_limit = int(
-        policy_data.get("weekend_limit_minutes")
-        if policy_data and policy_data.get("weekend_limit_minutes") is not None
-        else saved_quota.get("weekend", server_daily_limit)
-    )
-
     is_weekend_now = datetime.now().weekday() >= 5
+
+    if policy_data and policy_data.get("daily_limit_minutes") is not None:
+        if not saved_quota:
+            weekday_limit = server_daily_limit
+            weekend_limit = server_daily_limit
+        else:
+            prev_effective = (
+                int(saved_quota.get("weekend", server_daily_limit))
+                if is_weekend_now
+                else int(saved_quota.get("weekday", server_daily_limit))
+            )
+            delta = server_daily_limit - prev_effective
+            weekday_limit = max(0, int(saved_quota.get("weekday", server_daily_limit)) + delta)
+            weekend_limit = max(0, int(saved_quota.get("weekend", server_daily_limit)) + delta)
+        if active_device_id:
+            QUOTA_BY_DEVICE[active_device_id] = {
+                "weekday": weekday_limit,
+                "weekend": weekend_limit,
+            }
+    else:
+        weekday_limit = int(saved_quota.get("weekday", server_daily_limit))
+        weekend_limit = int(saved_quota.get("weekend", server_daily_limit))
+
     effective_daily_limit = weekend_limit if is_weekend_now else weekday_limit
 
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
@@ -173,7 +204,6 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
                 }
             )
 
-    # agent.py gửi used_seconds tích lũy qua trường uptime_sec ở /heartbeat
     total_sec = max(0, int(active_device.get("uptime_sec") or 0)) if active_device else 0
     limit_seconds = effective_daily_limit * 60
     remaining_seconds = max(0, limit_seconds - total_sec)
@@ -193,15 +223,41 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         active_device and is_fresh and agent_status in ("online", "running", "paused")
     )
 
-    requests_view = [
-        {
-            "id": r.get("id"),
-            "req_type": r.get("request_type") or "request",
-            "detail": r.get("reason") or r.get("target") or "",
-            "status": r.get("status") or "pending",
-        }
-        for r in raw_requests
-    ]
+    requests_view = []
+    for r in raw_requests:
+        raw_type = (r.get("request_type") or "").strip()
+        target_str = (r.get("target") or "").strip()
+        reason_str = (r.get("reason") or "").strip()
+
+        if raw_type == "extend_time" or target_str.startswith("+"):
+            mins_req = _extract_minutes_from_target(target_str)
+            label_type = "Xin thêm giờ"
+            time_text = _format_minutes_label(mins_req)
+            detail_text = (
+                f"Xin thêm {time_text} — Lý do: {reason_str}"
+                if reason_str
+                else f"Xin thêm {time_text}"
+            )
+        elif raw_type == "unblock_target":
+            label_type = "Báo chặn nhầm"
+            subj = target_str or "trang web/ứng dụng"
+            detail_text = (
+                f"Báo chặn nhầm '{subj}' — Lý do: {reason_str}"
+                if reason_str
+                else f"Báo chặn nhầm '{subj}'"
+            )
+        else:
+            label_type = "Yêu cầu từ bé"
+            detail_text = reason_str or target_str or "Không có nội dung"
+
+        requests_view.append(
+            {
+                "id": r.get("id"),
+                "req_type": label_type,
+                "detail": detail_text,
+                "status": r.get("status") or "pending",
+            }
+        )
 
     logs_view = []
     for item in raw_logs:
@@ -452,8 +508,6 @@ def update_policy(
                 f"/policy/{device_id}",
                 json={
                     "daily_limit_minutes": effective_limit,
-                    "weekday_limit_minutes": QUOTA_BY_DEVICE[device_id]["weekday"],
-                    "weekend_limit_minutes": QUOTA_BY_DEVICE[device_id]["weekend"],
                     "schedule_7x48": {},
                     "blocked_domains": parse_csv_list(blocked_domains),
                     "blocked_apps": parse_csv_list(blocked_apps),
@@ -469,15 +523,44 @@ def decide_request(req_id: int, request: Request, decision: str = Form(...)):
     if not user:
         return RedirectResponse("/login", status_code=302)
     if decision in {"approved", "rejected"}:
-        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
-            client.post(
-                f"/requests/{req_id}/decision",
-                json={
-                    "decision": decision,
-                    "extra_minutes": 15 if decision == "approved" else 0,
-                    "note": "Cập nhật từ Dashboard phụ huynh",
-                },
-            )
+        extra_min = 15
+        if decision == "approved":
+            try:
+                with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                    r_list = client.get("/requests")
+                    if r_list.status_code == 200:
+                        matched = next(
+                            (x for x in r_list.json() if int(x.get("id", -1)) == int(req_id)),
+                            None,
+                        )
+                        if matched and (
+                            matched.get("request_type") == "extend_time"
+                            or str(matched.get("target") or "").startswith("+")
+                        ):
+                            extra_min = _extract_minutes_from_target(matched.get("target"))
+                    client.post(
+                        f"/requests/{req_id}/decision",
+                        json={
+                            "decision": decision,
+                            "extra_minutes": extra_min,
+                            "note": f"Duyệt thêm {_format_minutes_label(extra_min)} từ Dashboard",
+                        },
+                    )
+            except httpx.HTTPError:
+                pass
+        else:
+            try:
+                with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                    client.post(
+                        f"/requests/{req_id}/decision",
+                        json={
+                            "decision": decision,
+                            "extra_minutes": 0,
+                            "note": "Từ chối yêu cầu từ Dashboard",
+                        },
+                    )
+            except httpx.HTTPError:
+                pass
     return RedirectResponse("/dashboard", status_code=302)
 
 

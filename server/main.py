@@ -465,25 +465,55 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
 
     now = utcnow()
     req.status = payload.decision
-    req.extra_minutes = payload.extra_minutes if payload.decision == "approved" else 0
+    req.extra_minutes = payload.extra_minutes if (payload.decision == "approved" and req.request_type == "extend_time") else 0
     req.decision_note = payload.note
     req.decided_at = now
 
-    if payload.decision == "approved" and req.request_type == "extend_time" and payload.extra_minutes > 0:
+    if payload.decision == "approved":
         policy = db.query(models.Policy).filter(models.Policy.device_id == req.device_id).first()
         if policy:
-            next_version = policy.policy_version + 1
-            policy.daily_limit_minutes += payload.extra_minutes
-            policy.policy_version = next_version
             domains = json.loads(policy.blocked_domains_json or "[]")
-            policy.signature = sign_policy_payload(req.device_id, next_version, policy.daily_limit_minutes, domains)
-            policy.updated_at = now
+            apps = json.loads(policy.blocked_apps_json or "[]")
+            changed = False
+
+            if req.request_type == "extend_time" and payload.extra_minutes > 0:
+                policy.daily_limit_minutes += payload.extra_minutes
+                changed = True
+            elif req.request_type == "unblock_target" and req.target:
+                target_clean = req.target.strip().lower()
+                target_no_www = target_clean[4:] if target_clean.startswith("www.") else target_clean
+                new_domains = [
+                    d for d in domains
+                    if d.strip().lower() not in (target_clean, target_no_www, f"www.{target_no_www}")
+                ]
+                new_apps = [
+                    a for a in apps
+                    if a.strip().lower() not in (target_clean, f"{target_clean}.exe")
+                ]
+                if len(new_domains) != len(domains) or len(new_apps) != len(apps):
+                    domains = new_domains
+                    apps = new_apps
+                    policy.blocked_domains_json = json.dumps(domains)
+                    policy.blocked_apps_json = json.dumps(apps)
+                    changed = True
+
+            if changed:
+                next_version = policy.policy_version + 1
+                policy.policy_version = next_version
+                policy.signature = sign_policy_payload(req.device_id, next_version, policy.daily_limit_minutes, domains)
+                policy.updated_at = now
 
     audit = models.AuditLog(
         actor="parent1",
         action=f"request_{payload.decision}",
         target=str(request_id),
-        detail_json=json.dumps({"device_id": req.device_id, "extra_minutes": req.extra_minutes, "note": payload.note}),
+        detail_json=json.dumps({
+            "device_id": req.device_id,
+            "request_type": req.request_type,
+            "target": req.target,
+            "extra_minutes": req.extra_minutes,
+            "note": payload.note,
+        }),
     )
     db.add(audit)
     db.commit()
