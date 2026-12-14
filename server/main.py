@@ -356,8 +356,21 @@ def list_access_requests(db: Session = Depends(get_db)):
 
 
 @app.get("/devices")
-def list_devices(db: Session = Depends(get_db)):
-    rows = db.query(models.Device).order_by(models.Device.last_seen.desc()).all()
+def list_devices(parent_email: str | None = None, db: Session = Depends(get_db)):
+    query = db.query(models.Device)
+    if parent_email:
+        clean_email = parent_email.strip().lower()
+        parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
+        if not parent:
+            return []
+        child_ids = [
+            c.id for c in db.query(models.Child).filter(models.Child.parent_id == parent.id).all()
+        ]
+        if not child_ids:
+            return []
+        query = query.filter(models.Device.child_id.in_(child_ids))
+
+    rows = query.order_by(models.Device.last_seen.desc()).all()
     return [
         {
             "device_id": d.id,
@@ -412,6 +425,25 @@ def list_audit_logs(target: str | None = None, limit: int = 50, db: Session = De
         for log in rows
     ]
 
+@app.get("/children")
+def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
+    query = db.query(models.Child)
+    if parent_email:
+        clean_email = parent_email.strip().lower()
+        parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
+        if not parent:
+            return []
+        query = query.filter(models.Child.parent_id == parent.id)
+
+    rows = query.order_by(models.Child.id.asc()).all()
+    return [
+        {
+            "child_id": c.id,
+            "parent_id": c.parent_id,
+            "name": c.name,
+        }
+        for c in rows
+    ]
 
 @app.put("/policy/{device_id}")
 def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
@@ -524,4 +556,46 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
         "status": req.status,
         "extra_minutes": req.extra_minutes,
         "decision_note": req.decision_note,
+    }
+
+class RegisterParentRequest(BaseModel):
+    email: str
+    password_hash: str
+    child_name: str
+
+@app.post("/auth/register-parent", status_code=201)
+def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depends(get_db)):
+    clean_email = payload.email.strip().lower()
+    clean_child_name = payload.child_name.strip()
+    if not clean_email or not clean_child_name:
+        raise HTTPException(status_code=400, detail="Email and child_name are required")
+
+    parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
+    if not parent:
+        base_username = clean_email.split("@")[0][:40] or "parent"
+        candidate_username = base_username
+        suffix = 1
+        while db.query(models.Parent).filter(models.Parent.username == candidate_username).first():
+            suffix += 1
+            candidate_username = f"{base_username[:35]}_{suffix}"
+
+        parent = models.Parent(
+            username=candidate_username,
+            email=clean_email,
+            password_hash=payload.password_hash,
+        )
+        db.add(parent)
+        db.commit()
+        db.refresh(parent)
+
+    child = models.Child(parent_id=parent.id, name=clean_child_name)
+    db.add(child)
+    db.commit()
+    db.refresh(child)
+
+    return {
+        "parent_id": parent.id,
+        "email": parent.email,
+        "child_id": child.id,
+        "child_name": child.name,
     }

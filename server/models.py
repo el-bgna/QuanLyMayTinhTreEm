@@ -13,6 +13,7 @@ class Parent(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(64), unique=True, nullable=False)
+    email = Column(String(128), unique=True, index=True, nullable=True)
     password_hash = Column(String(255), nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
