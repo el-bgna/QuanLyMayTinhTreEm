@@ -267,6 +267,8 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "domain_blocked",
         "daily_limit_reached",
         "clock_tamper_detected",
+        "agent_unexpected_offline",
+        "agent_graceful_shutdown",
     }
 
     events = []
@@ -305,6 +307,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     is_online = bool(
         active_device and is_fresh and agent_status in ("online", "running", "paused")
     )
+    is_unexpected_offline = bool(active_device and agent_status == "unexpected_offline")
 
     requests_view = []
     for r in raw_requests:
@@ -388,6 +391,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "remaining_seconds": remaining_seconds,
         "is_online": is_online,
         "is_paused": is_paused,
+        "is_unexpected_offline": is_unexpected_offline,
         "blocked_count": blocked_count,
         "events": events,
         "requests": requests_view,
@@ -538,6 +542,7 @@ def usage_status(request: Request):
         "daily_limit_minutes": get_active_quota(data["child"]),
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
+        "is_unexpected_offline": data["is_unexpected_offline"],
     }
 
 
@@ -553,6 +558,7 @@ def live_feeds(request: Request):
         "policy_version": data["child"]["policy_version"],
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
+        "is_unexpected_offline": data["is_unexpected_offline"],
         "used_seconds": data["used_seconds"],
         "remaining_seconds": data["remaining_seconds"],
         "requests": data["requests"],
@@ -683,6 +689,7 @@ def delete_data(child_id: int, request: Request):
         return RedirectResponse("/login", status_code=302)
     return RedirectResponse("/dashboard", status_code=302)
 
+
 @app.post("/api/enroll-code")
 def create_enroll_code_for_user(request: Request):
     user = get_current_user(request)
@@ -718,6 +725,7 @@ def create_enroll_code_for_user(request: Request):
             return r_code.json()
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
+
 
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):

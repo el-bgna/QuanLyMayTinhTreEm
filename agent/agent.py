@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import ctypes
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -10,6 +11,7 @@ import re
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -24,6 +26,9 @@ HOSTS_MARKER_END = "# <<< OGK-AGENT BLOCK END <<<"
 DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe", "notepad.exe"]
 IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
+
+_SHUTDOWN_NOTIFIED = False
+_CTRL_HANDLER_REF = None
 
 
 class LASTINPUTINFO(ctypes.Structure):
@@ -84,6 +89,67 @@ def api_request(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
+
+
+def register_graceful_shutdown(server_url: str, device_id: str, token: str) -> None:
+    """Báo cho Server biết khi Windows tắt máy hoặc đăng xuất bình thường (End task sẽ không chạy hàm này)."""
+    global _CTRL_HANDLER_REF
+
+    def _send_shutdown():
+        global _SHUTDOWN_NOTIFIED
+        if _SHUTDOWN_NOTIFIED:
+            return
+        _SHUTDOWN_NOTIFIED = True
+        try:
+            api_request(
+                f"{server_url.rstrip('/')}/agent/shutdown",
+                method="POST",
+                payload={"device_id": device_id},
+                token=token,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+
+    atexit.register(_send_shutdown)
+
+    if os.name == "nt":
+        try:
+            HANDLER_FUNC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+            def _console_ctrl_handler(ctrl_type: int) -> bool:
+                # 5: CTRL_LOGOFF_EVENT, 6: CTRL_SHUTDOWN_EVENT, 2: CTRL_CLOSE_EVENT
+                if ctrl_type in (2, 5, 6):
+                    _send_shutdown()
+                return False
+
+            _CTRL_HANDLER_REF = HANDLER_FUNC(_console_ctrl_handler)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_CTRL_HANDLER_REF, True)
+        except Exception:
+            pass
+
+
+def launch_tray_ui_if_needed() -> None:
+    """Tự động mở tray_ui.py kèm theo nếu chưa có tiến trình nào mở cổng 8765."""
+    tray_script = BASE_DIR / "tray_ui.py"
+    if not tray_script.exists():
+        return
+    try:
+        with socket.create_connection(("127.0.0.1", 8765), timeout=0.3):
+            return
+    except Exception:
+        pass
+
+    py_exe = sys.executable
+    if os.name == "nt" and py_exe.lower().endswith("python.exe"):
+        pythonw = py_exe[:-10] + "pythonw.exe"
+        if Path(pythonw).exists():
+            py_exe = pythonw
+
+    try:
+        subprocess.Popen([py_exe, str(tray_script)], cwd=str(BASE_DIR))
+    except Exception as exc:
+        print(f"[agent] Khong the tu mo tray_ui.py: {exc}")
 
 
 def enroll_device(server_url: str, enroll_code: str) -> dict:
@@ -511,6 +577,8 @@ def main() -> None:
         print("[agent] Da gui yeu cau xin them gio:", json.dumps(res, ensure_ascii=False))
         return
 
+    register_graceful_shutdown(server_url, device_id, token)
+
     cfg_lock = threading.Lock()
     state_ref = {
         "is_online": False,
@@ -536,6 +604,7 @@ def main() -> None:
         cfg, state_ref, cfg_lock, save_config, enqueue_event,
         server_url, device_id, token
     )
+    launch_tray_ui_if_needed()
 
     print(f"[agent] Bat dau chay cho {device_id} -> {server_url}")
     last_tick = time.monotonic()
@@ -660,7 +729,6 @@ def main() -> None:
                         notified_set.add(rid)
                         title_vn, msg_vn, added_mins = _build_decision_notification(item)
 
-                        # Nếu Server chưa tự tăng daily_limit_minutes trong policy khi duyệt cộng giờ, cộng trực tiếp tại đây
                         if status == "approved" and added_mins > 0:
                             pol = cfg.setdefault("policy", {})
                             cur_limit = int(pol.get("daily_limit_minutes", 120))

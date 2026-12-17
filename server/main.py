@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -74,8 +75,48 @@ def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_
     return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
+async def monitor_agent_heartbeat():
+    """Quét mỗi 5 giây: nếu quá 20 giây không nhận heartbeat mà trước đó đang online/paused -> nghi ngờ bị tắt lén."""
+    while True:
+        await asyncio.sleep(5)
+        db = SessionLocal()
+        try:
+            now = utcnow()
+            active_devices = (
+                db.query(models.Device)
+                .filter(models.Device.agent_status.in_(["online", "running", "paused"]))
+                .all()
+            )
+            for dev in active_devices:
+                if not dev.last_seen:
+                    continue
+                last_seen = dev.last_seen
+                if last_seen.tzinfo is None:
+                    last_seen = last_seen.replace(tzinfo=timezone.utc)
+
+                if (now - last_seen).total_seconds() > 20:
+                    dev.agent_status = "unexpected_offline"
+                    alert_event = models.EventLog(
+                        device_id=dev.id,
+                        idempotency_key=f"tamper_{dev.id}_{int(now.timestamp())}",
+                        event_type="agent_unexpected_offline",
+                        target=dev.hostname,
+                        detail_json=json.dumps({
+                            "reason": "Mất tín hiệu đột ngột (nghi ngờ trẻ tắt Agent trong Task Manager)",
+                            "last_seen_utc": last_seen.isoformat(),
+                        }),
+                        occurred_at=now,
+                    )
+                    db.add(alert_event)
+            db.commit()
+        except Exception as e:
+            print(f"[Heartbeat Monitor Error] {e}")
+        finally:
+            db.close()
+
+
 @app.on_event("startup")
-def seed_initial_data():
+async def on_startup():
     db = SessionLocal()
     try:
         parent = db.query(models.Parent).filter(models.Parent.username == "parent1").first()
@@ -93,6 +134,8 @@ def seed_initial_data():
             db.refresh(child)
     finally:
         db.close()
+
+    asyncio.create_task(monitor_agent_heartbeat())
 
 
 class CreateEnrollCodeRequest(BaseModel):
@@ -112,6 +155,10 @@ class HeartbeatRequest(BaseModel):
     uptime_sec: int = 0
     agent_status: str = "running"
     is_idle: bool = False
+
+
+class ShutdownRequest(BaseModel):
+    device_id: str
 
 
 class EventItem(BaseModel):
@@ -261,6 +308,30 @@ def device_heartbeat(
         "is_idle": payload.is_idle,
         "pending_commands": [],
     }
+
+
+@app.post("/agent/shutdown")
+def agent_graceful_shutdown(
+    payload: ShutdownRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    device = verify_device_token(db, payload.device_id, credentials)
+    now = utcnow()
+    device.agent_status = "offline"
+    device.last_seen = now
+
+    row = models.EventLog(
+        device_id=device.id,
+        idempotency_key=f"shutdown_{device.id}_{int(now.timestamp())}",
+        event_type="agent_graceful_shutdown",
+        target=device.hostname,
+        detail_json=json.dumps({"reason": "Tắt máy hoặc dừng hệ thống bình thường"}),
+        occurred_at=now,
+    )
+    db.add(row)
+    db.commit()
+    return {"status": "ok", "agent_status": "offline"}
 
 
 @app.get("/policy/{device_id}")
@@ -425,6 +496,7 @@ def list_audit_logs(target: str | None = None, limit: int = 50, db: Session = De
         for log in rows
     ]
 
+
 @app.get("/children")
 def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
     query = db.query(models.Child)
@@ -444,6 +516,7 @@ def list_children(parent_email: str | None = None, db: Session = Depends(get_db)
         }
         for c in rows
     ]
+
 
 @app.put("/policy/{device_id}")
 def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
@@ -558,10 +631,12 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
         "decision_note": req.decision_note,
     }
 
+
 class RegisterParentRequest(BaseModel):
     email: str
     password_hash: str
     child_name: str
+
 
 @app.post("/auth/register-parent", status_code=201)
 def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depends(get_db)):
