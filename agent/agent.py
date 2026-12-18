@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from app_blocker import AppBlocker, BlockActionResult
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
@@ -24,6 +26,7 @@ HOSTS_MARKER_END = "# <<< OGK-AGENT BLOCK END <<<"
 DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe", "notepad.exe"]
 IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
+INVENTORY_SYNC_INTERVAL_SEC = 15.0
 
 
 class LASTINPUTINFO(ctypes.Structure):
@@ -92,7 +95,7 @@ def enroll_device(server_url: str, enroll_code: str) -> dict:
         "enroll_code": enroll_code.strip().upper(),
         "hostname": socket.gethostname() or "win11-client",
         "os_version": f"{platform.system()} {platform.release()}",
-        "agent_version": "0.1.0",
+        "agent_version": "0.2.0",
     }
     res = api_request(url, method="POST", payload=body)
     return res if isinstance(res, dict) else {}
@@ -206,7 +209,23 @@ def apply_hosts_block(blocked_domains: list[str]) -> bool:
         return False
 
 
-def enforce_blocked_apps(blocked_apps: list[str]) -> list[str]:
+def show_transparent_block_popup(title: str, message: str) -> None:
+    if os.name != "nt":
+        return
+
+    def _worker() -> None:
+        try:
+            MB_OK = 0x00000000
+            MB_ICONWARNING = 0x00000030
+            MB_TOPMOST = 0x00040000
+            ctypes.windll.user32.MessageBoxW(None, message, title, MB_OK | MB_ICONWARNING | MB_TOPMOST)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def enforce_blocked_apps_legacy(blocked_apps: list[str]) -> list[str]:
     if os.name != "nt" or not blocked_apps:
         return []
 
@@ -332,6 +351,24 @@ def _build_decision_notification(item: dict) -> tuple[str, str, int]:
     )
 
 
+def _normalize_learned_map(raw_map: object, blocked_names: Iterable[str], legacy_hashes: Iterable[str]) -> dict[str, list[str]]:
+    allowed = {str(n or "").strip().lower() for n in blocked_names if str(n or "").strip()}
+    cleaned: dict[str, set[str]] = {}
+    if isinstance(raw_map, dict):
+        for k, vals in raw_map.items():
+            key = str(k or "").strip().lower()
+            if not key or key not in allowed:
+                continue
+            hs = {str(h or "").strip().lower() for h in (vals or []) if str(h or "").strip()}
+            if hs:
+                cleaned[key] = hs
+    legacy = {str(h or "").strip().lower() for h in (legacy_hashes or []) if str(h or "").strip()}
+    if legacy and not cleaned and allowed:
+        for key in allowed:
+            cleaned[key] = set(legacy)
+    return {k: sorted(v) for k, v in sorted(cleaned.items()) if v}
+
+
 class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
@@ -450,6 +487,7 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=3, help="Chu ky heartbeat (giay)")
     parser.add_argument("--request-time", type=int, default=0, help="Gui yeu cau xin them N phut roi thoat")
     parser.add_argument("--reason", default="Em can them thoi gian hoan thanh bai tap", help="Ly do gui yeu cau")
+    parser.add_argument("--no-popup", action="store_true", help="Tat hop thoai MessageBox khi chan app")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -468,8 +506,12 @@ def main() -> None:
                 "daily_limit_minutes": 120,
                 "blocked_domains": [],
                 "blocked_apps": [],
+                "blocked_app_hashes": [],
+                "allowed_app_hashes": [],
                 "safesearch_enabled": True,
             },
+            "learned_app_map": {},
+            "learned_app_hashes": [],
             "usage_date": today_str(),
             "used_seconds": 0,
             "usage_by_date": {},
@@ -482,10 +524,16 @@ def main() -> None:
     cfg.setdefault("offline_queue", [])
     cfg.setdefault("usage_by_date", {})
     cfg.setdefault("notified_request_ids", [])
+    cfg.setdefault("learned_app_map", {})
+    cfg.setdefault("learned_app_hashes", [])
     if not isinstance(cfg["usage_by_date"], dict):
         cfg["usage_by_date"] = {}
     if not isinstance(cfg["notified_request_ids"], list):
         cfg["notified_request_ids"] = []
+    if not isinstance(cfg["learned_app_map"], dict):
+        cfg["learned_app_map"] = {}
+    if not isinstance(cfg["learned_app_hashes"], list):
+        cfg["learned_app_hashes"] = []
 
     current_day = today_str()
     if cfg.get("usage_date") and "used_seconds" in cfg:
@@ -519,6 +567,24 @@ def main() -> None:
         "pending_notifications": [],
     }
 
+    init_pol = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+    init_blocked_names = init_pol.get("blocked_apps", []) or []
+    init_learned_map = _normalize_learned_map(
+        cfg.get("learned_app_map"),
+        init_blocked_names,
+        cfg.get("learned_app_hashes", []),
+    )
+    cfg["learned_app_map"] = init_learned_map
+    cfg["learned_app_hashes"] = sorted({h for hs in init_learned_map.values() for h in hs})
+
+    app_blocker = AppBlocker(
+        blocked_names=init_blocked_names,
+        blocked_sha256=init_pol.get("blocked_app_hashes") or init_pol.get("blocked_sha256") or [],
+        learned_map=init_learned_map,
+        allowed_sha256=init_pol.get("allowed_app_hashes") or init_pol.get("allowed_sha256") or [],
+        policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
+    )
+
     def enqueue_event(event_type: str, target: str, duration_sec: int = 0, detail: dict | None = None) -> None:
         ev = {
             "idempotency_key": f"{event_type}-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
@@ -532,6 +598,22 @@ def main() -> None:
         recent.append(f"{datetime.now().strftime('%H:%M')} - {event_type}: {target}")
         state_ref["recent_usage"] = recent[-30:]
 
+    def on_app_blocked(decision, terminated: bool) -> None:
+        title = "Ứng dụng tạm dừng theo luật gia đình"
+        msg = (
+            f"Ứng dụng: {decision.process_name}\n"
+            f"Lý do: {decision.reason}\n"
+            f"Nguồn luật: {decision.policy_source}\n"
+            f"Trạng thái: {'Đã dừng' if terminated else 'Không dừng được'}"
+        )
+        state_ref.setdefault("pending_notifications", []).append({
+            "id": f"appblock-{decision.pid}-{int(time.time())}",
+            "title": title,
+            "message": msg,
+        })
+        if not args.no_popup:
+            show_transparent_block_popup(title, msg)
+
     start_local_tray_bridge(
         cfg, state_ref, cfg_lock, save_config, enqueue_event,
         server_url, device_id, token
@@ -543,6 +625,8 @@ def main() -> None:
     last_server_utc: str | None = None
     first_sync_done = False
     last_lock_mono = 0.0
+    last_inventory_sync = -INVENTORY_SYNC_INTERVAL_SEC
+    sent_inventory_hashes: set[str] = set()
 
     while True:
         now_mono = time.monotonic()
@@ -629,8 +713,22 @@ def main() -> None:
                     if hb.get("need_sync") or latest_ver != current_ver or not first_sync_done:
                         policy = api_request(f"{server_url}/policy/{device_id}", method="GET")
                         if isinstance(policy, dict):
+                            blocked_names = policy.get("blocked_apps", []) or []
+                            filtered_map = _normalize_learned_map(
+                                cfg.get("learned_app_map"),
+                                blocked_names,
+                                [],
+                            )
+                            active_learned = {h for hs in filtered_map.values() for h in hs}
+                            if isinstance(policy.get("blocked_app_hashes"), list):
+                                policy["blocked_app_hashes"] = [
+                                    h for h in policy["blocked_app_hashes"]
+                                    if str(h or "").strip().lower() in active_learned
+                                ]
                             cfg["policy"] = policy
                             cfg["policy_version"] = int(policy.get("policy_version", current_ver))
+                            cfg["learned_app_map"] = filtered_map
+                            cfg["learned_app_hashes"] = sorted(active_learned)
                             apply_hosts_block(policy.get("blocked_domains", []))
                             first_sync_done = True
                             print(
@@ -639,7 +737,6 @@ def main() -> None:
                                 f"domains={policy.get('blocked_domains')}, apps={policy.get('blocked_apps')}"
                             )
 
-                # Kiểm tra các yêu cầu đã được duyệt / từ chối từ Server
                 req_list = api_request(f"{server_url}/requests", method="GET", token=token)
                 if isinstance(req_list, list):
                     notified_set = {int(x) for x in cfg.get("notified_request_ids", []) if str(x).isdigit()}
@@ -660,7 +757,6 @@ def main() -> None:
                         notified_set.add(rid)
                         title_vn, msg_vn, added_mins = _build_decision_notification(item)
 
-                        # Nếu Server chưa tự tăng daily_limit_minutes trong policy khi duyệt cộng giờ, cộng trực tiếp tại đây
                         if status == "approved" and added_mins > 0:
                             pol = cfg.setdefault("policy", {})
                             cur_limit = int(pol.get("daily_limit_minutes", 120))
@@ -684,6 +780,32 @@ def main() -> None:
 
             state_ref["is_online"] = server_online
 
+            if now_mono - last_inventory_sync >= INVENTORY_SYNC_INTERVAL_SEC:
+                last_inventory_sync = now_mono
+                collect_fn = getattr(app_blocker, "collect_running_app_inventory", None)
+                inventory = collect_fn() if callable(collect_fn) else []
+                pending_inventory = [
+                    item
+                    for item in inventory
+                    if str(item.get("sha256") or "").lower()
+                    and str(item.get("sha256") or "").lower() not in sent_inventory_hashes
+                ]
+                if pending_inventory and server_online:
+                    try:
+                        api_request(
+                            f"{server_url}/apps/inventory",
+                            method="POST",
+                            payload={"device_id": device_id, "apps": pending_inventory},
+                            token=token,
+                        )
+                        for item in pending_inventory:
+                            sent_inventory_hashes.add(str(item["sha256"]).lower())
+                    except urllib.error.HTTPError as exc:
+                        if exc.code != 404:
+                            print(f"[agent] Chua gui duoc danh sach ung dung SHA-256: HTTP {exc.code}")
+                    except Exception as exc:
+                        print(f"[agent] Chua gui duoc danh sach ung dung SHA-256: {exc}")
+
             if server_online and elapsed > 0 and not is_idle and not clock_shifted_back:
                 new_events.append({
                     "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
@@ -696,21 +818,56 @@ def main() -> None:
                 recent.append(f"{datetime.now().strftime('%H:%M')} - Hoạt động máy tính (+{elapsed}s)")
                 state_ref["recent_usage"] = recent[-30:]
 
-            killed_apps = enforce_blocked_apps(cfg.get("policy", {}).get("blocked_apps", []))
-            for app_name in killed_apps:
-                print(f"[agent] Da chan ung dung cam: {app_name}")
-                new_events.append({
-                    "idempotency_key": f"appblock-{device_id}-{app_name}-{int(now_wall)}",
-                    "event_type": "app_blocked",
-                    "target": app_name,
-                    "occurred_at": utcnow_iso(),
-                    "detail": {"action": "taskkill"},
-                })
+            pol = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+            blocked_names = pol.get("blocked_apps", []) or []
+            filtered_map = _normalize_learned_map(
+                cfg.get("learned_app_map"),
+                blocked_names,
+                [],
+            )
+            app_blocker.update_policy(
+                blocked_names=blocked_names,
+                blocked_sha256=pol.get("blocked_app_hashes") or pol.get("blocked_sha256") or [],
+                learned_map=filtered_map,
+                allowed_sha256=pol.get("allowed_app_hashes") or pol.get("allowed_sha256") or [],
+                policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
+            )
+            if app_blocker.sync_learned_with_blocked_names(blocked_names):
+                cfg["learned_app_map"] = app_blocker.learned_map_dict()
+                cfg["learned_app_hashes"] = app_blocker.learned_hashes()
 
-            limit_sec = int(cfg.get("policy", {}).get("daily_limit_minutes", 120)) * 60
+            block_results: list[BlockActionResult] = app_blocker.enforce_once(notify_callback=on_app_blocked)
+            learned_updated = False
+            for res in block_results:
+                dec = res.decision
+                if getattr(res, "learned_hash", False):
+                    learned_updated = True
+                print(
+                    f"[agent] Da chan ung dung cam: {dec.process_name} "
+                    f"({dec.matched_by}, terminated={res.terminated})"
+                )
+                new_events.append({
+                    "idempotency_key": f"appblock-{device_id}-{dec.process_name}-{dec.pid}-{int(now_wall)}",
+                    "event_type": "app_blocked",
+                    "target": dec.process_name,
+                    "occurred_at": utcnow_iso(),
+                    "detail": {
+                        "action": "terminate",
+                        "matched_by": dec.matched_by,
+                        "sha256": dec.sha256,
+                        "exe_path": dec.exe_path,
+                        "terminated": res.terminated,
+                        "reason": dec.reason,
+                    },
+                })
+            if learned_updated:
+                cfg["learned_app_map"] = app_blocker.learned_map_dict()
+                cfg["learned_app_hashes"] = app_blocker.learned_hashes()
+
+            limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
             if cfg["used_seconds"] >= limit_sec:
                 print("[agent] Da het thoi gian su dung trong ngay!")
-                enforce_blocked_apps(DEFAULT_TIMEUP_APPS)
+                enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
                 new_events.append({
                     "idempotency_key": f"quota-{today_str()}-{limit_sec}-{cfg['used_seconds'] // 60}",
                     "event_type": "daily_limit_reached",
