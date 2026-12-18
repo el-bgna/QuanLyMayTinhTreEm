@@ -303,7 +303,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     )
     if last_seen_dt is not None and last_seen_dt.tzinfo is None:
         last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
-    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 15)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 8)
     agent_status = active_device.get("agent_status") if active_device else ""
     is_paused = bool(active_device and is_fresh and agent_status == "paused")
     is_online = bool(

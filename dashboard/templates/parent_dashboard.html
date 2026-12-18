@@ -164,10 +164,13 @@
     let remainingSec = {{ remaining_seconds | default(7200) }};
     let isOnline = {{ "true" if is_online else "false" }};
     let isPaused = {{ "true" if is_paused else "false" }};
-    let lastSyncedAt = Date.now();
+    let lastSyncedAt = isOnline ? Date.now() : 0;
     let justReconnectedAt = 0;
-    const ACTIVE_SYNC_WINDOW_MS = 1500;
-    const STALE_MS = 2500;
+    let isPolling = false;
+    let lastRenderedKey = "";
+
+    const ACTIVE_SYNC_WINDOW_MS = 2600;
+    const STALE_MS = 3500;
 
     const usedEl = document.getElementById("used-time-text");
     const countdownEl = document.getElementById("countdown-timer");
@@ -181,42 +184,50 @@
     }
 
     function isConnectionFresh() {
-      return isOnline && ((Date.now() - lastSyncedAt) <= STALE_MS);
+      return isOnline && lastSyncedAt > 0 && ((Date.now() - lastSyncedAt) <= STALE_MS);
     }
 
     function canCountNow() {
       if (Date.now() - justReconnectedAt < 2000) return false;
-      const syncFresh = (Date.now() - lastSyncedAt) <= ACTIVE_SYNC_WINDOW_MS;
-      return isOnline && syncFresh && !isPaused && remainingSec > 0;
+      const syncFresh = isOnline && lastSyncedAt > 0 && ((Date.now() - lastSyncedAt) <= ACTIVE_SYNC_WINDOW_MS);
+      return syncFresh && !isPaused && remainingSec > 0;
     }
 
     function renderTimer() {
       const onlineNow = isConnectionFresh();
+      const usedMin = Math.floor(usedSec / 60);
+      const hms = formatHMS(remainingSec);
 
-      if (usedEl) {
-        if (!onlineNow) {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (máy đang offline)`;
-        } else if (isPaused) {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (đang tạm ngưng)`;
-        } else {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút`;
-        }
-      }
+      const usedText = !onlineNow
+        ? `${usedMin} phút (máy đang offline)`
+        : isPaused
+          ? `${usedMin} phút (đang tạm ngưng)`
+          : `${usedMin} phút`;
 
+      const countdownText = !onlineNow
+        ? `${hms} (máy đang offline)`
+        : isPaused
+          ? `${hms} (đang tạm ngưng)`
+          : remainingSec > 0
+            ? hms
+            : "Hết giờ (00:00:00)";
+
+      const countdownColor = !onlineNow
+        ? "#94a3b8"
+        : isPaused
+          ? "#facc15"
+          : remainingSec <= 300
+            ? "#f87171"
+            : "#38bdf8";
+
+      const renderKey = `${usedText}|${countdownText}|${countdownColor}`;
+      if (renderKey === lastRenderedKey) return;
+      lastRenderedKey = renderKey;
+
+      if (usedEl) usedEl.textContent = usedText;
       if (countdownEl) {
-        if (!onlineNow) {
-          countdownEl.textContent = `${formatHMS(remainingSec)} (máy đang offline)`;
-          countdownEl.style.color = "#94a3b8";
-        } else if (isPaused) {
-          countdownEl.textContent = `${formatHMS(remainingSec)} (đang tạm ngưng)`;
-          countdownEl.style.color = "#facc15";
-        } else if (remainingSec > 0) {
-          countdownEl.textContent = formatHMS(remainingSec);
-          countdownEl.style.color = remainingSec <= 300 ? "#f87171" : "#38bdf8";
-        } else {
-          countdownEl.textContent = "Hết giờ (00:00:00)";
-          countdownEl.style.color = "#f87171";
-        }
+        countdownEl.textContent = countdownText;
+        countdownEl.style.color = countdownColor;
       }
     }
 
@@ -237,14 +248,14 @@
         if (typeof data.used_seconds === "number" && data.used_seconds > 0) {
           usedSec = Math.max(usedSec, data.used_seconds);
         }
-        if (typeof data.remaining_seconds === "number" && usedSec > 0) {
+        if (typeof data.remaining_seconds === "number" && data.remaining_seconds >= 0) {
           remainingSec = Math.min(remainingSec, data.remaining_seconds);
         }
         renderTimer();
         return;
       }
 
-      if (!wasFresh && nextOnline) {
+      if (!wasFresh) {
         justReconnectedAt = Date.now();
         if (typeof data.used_seconds === "number" && data.used_seconds >= 0) {
           usedSec = data.used_seconds;
@@ -280,8 +291,15 @@
     }, 1000);
 
     async function pollUsage() {
+      if (isPolling) return;
+      isPolling = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1800);
       try {
-        const res = await fetch("/api/usage-status", { cache: "no-store" });
+        const res = await fetch("/api/usage-status", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!res.ok) {
           isOnline = false;
           renderTimer();
@@ -293,11 +311,14 @@
       } catch (err) {
         isOnline = false;
         renderTimer();
+      } finally {
+        clearTimeout(timeoutId);
+        isPolling = false;
       }
     }
 
     pollUsage();
-    setInterval(pollUsage, 1000);
+    setInterval(pollUsage, 2500);
   })();
 </script>
 
@@ -308,13 +329,14 @@
   var reqBody = document.getElementById("requests-tbody");
   var evBody = document.getElementById("events-tbody");
   var logBody = document.getElementById("logs-tbody");
+  var isRefreshing = false;
 
   function esc(val) {
     return String(val == null ? "" : val)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/&/g, "&")
+      .replace(/</g, "<")
+      .replace(/>/g, ">")
+      .replace(/"/g, """);
   }
 
   function paintRequests(items) {
@@ -375,13 +397,12 @@
   }
 
   function refreshFeeds() {
+    if (isRefreshing) return;
+    isRefreshing = true;
     fetch("/api/live-feeds", { cache: "no-store" })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
         if (!data || data.error) return;
-        if (typeof window.applyServerTimerState === "function") {
-          window.applyServerTimerState(data);
-        }
         if (blockedEl && typeof data.blocked_count === "number") {
           blockedEl.textContent = data.blocked_count;
         }
@@ -394,11 +415,14 @@
       })
       .catch(function (err) {
         console.error("Lỗi làm mới live-feeds:", err);
+      })
+      .finally(function () {
+        isRefreshing = false;
       });
   }
 
   refreshFeeds();
-  setInterval(refreshFeeds, 1500);
+  setInterval(refreshFeeds, 2500);
 })();
 </script>
 {% endblock %}
