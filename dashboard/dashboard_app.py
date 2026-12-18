@@ -604,6 +604,7 @@ def update_policy(
     quota_weekend: int = Form(...),
     blocked_domains: str = Form(""),
     blocked_apps: str = Form(""),
+    schedule_7x48_json: str = Form("{}"),
 ):
     user = get_current_user(request)
     if not user:
@@ -625,7 +626,8 @@ def update_policy(
                 json={
                     "daily_limit_minutes": effective_limit,
                     "schedule_7x48": {},
-                    "blocked_domains": parse_csv_list(blocked_domains),
+                    "schedule_7x48": json.loads(schedule_7x48_json or "{}") if schedule_7x48_json else {},
+                "blocked_domains": parse_csv_list(blocked_domains),
                     "blocked_apps": parse_csv_list(blocked_apps),
                     "safesearch_enabled": True,
                 },

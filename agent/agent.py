@@ -52,6 +52,17 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+
+def is_allowed_by_schedule(schedule_7x48, now_dt=None):
+    if not isinstance(schedule_7x48, dict) or not schedule_7x48:
+        return True
+    dt = now_dt or datetime.now()
+    slots = schedule_7x48.get(str(dt.weekday()))
+    if not isinstance(slots, list) or len(slots) != 48:
+        return True
+    slot_idx = dt.hour * 2 + (1 if dt.minute >= 30 else 0)
+    return bool(slots[slot_idx])
+
 def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 

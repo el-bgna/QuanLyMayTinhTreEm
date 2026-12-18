@@ -46,7 +46,110 @@
       <label for="blocked_apps">Ứng dụng chặn (tên tiến trình, cách nhau bởi dấu phẩy)</label>
       <input id="blocked_apps" type="text" name="blocked_apps" value="{{ child.blocked_apps }}" />
     </div>
-    <button type="submit" class="primary">Lưu chính sách mới</button>
+    
+<div style="margin-top: 16px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
+    <label style="font-weight:600;margin:0;">
+      L&#7883;ch tu&#7847;n cho ph&#233;p s&#7917; d&#7909;ng (7&#215;48 &mdash; m&#7895;i &#244; 30 ph&#250;t, xanh = cho ph&#233;p, x&#225;m = kh&#243;a)
+    </label>
+    <span id="schedule-hover-info" style="font-size:12px;font-weight:600;color:#0f172a;background:#f1f5f9;padding:3px 8px;border-radius:6px;">
+      Di chu&#7897;t v&#224;o &#244; &#273;&#7875; xem khung gi&#7901;
+    </span>
+  </div>
+  <input type="hidden" name="schedule_7x48_json" id="schedule_7x48_json" />
+  <div style="margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
+    <button type="button" onclick="setAllSchedule(1)">Cho phép t&#7845;t c&#7843;</button>
+    <button type="button" onclick="setAllSchedule(0)">Khóa t&#7845;t c&#7843;</button>
+    <button type="button" onclick="setPresetSchool()">M&#7851;u gi&#7901; h&#7885;c (T2-T6: 18h-21h, T7-CN: 8h-21h)</button>
+  </div>
+  <div style="overflow-x: auto; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px;">
+    <table id="schedule-grid" style="border-collapse: collapse; table-layout: fixed; width: max-content; font-size: 11px;"></table>
+  </div>
+</div>
+<script>
+  const DAY_LABELS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
+  const INIT_SCHEDULE = {{ (child.schedule_7x48 | default({})) | tojson }};
+  let scheduleState = {};
+  for (let d = 0; d < 7; d++) {
+    const k = String(d);
+    scheduleState[k] = (Array.isArray(INIT_SCHEDULE[k]) && INIT_SCHEDULE[k].length === 48)
+      ? INIT_SCHEDULE[k].map(v => v ? 1 : 0) : Array(48).fill(1);
+  }
+  function syncScheduleInput() {
+    document.getElementById("schedule_7x48_json").value = JSON.stringify(scheduleState);
+  }
+  function formatSlotInfo(d, s, val) {
+    const h = Math.floor(s / 2);
+    const hEnd = (h + 1) % 24;
+    const hStr = String(h).padStart(2, "0");
+    const hEndStr = String(hEnd).padStart(2, "0");
+    const half = s % 2 === 0 ? `${hStr}:00-${hStr}:30` : `${hStr}:30-${hEndStr}:00`;
+    const stateText = val ? "Cho phép" : "Khóa";
+    return `${DAY_LABELS[d]} \u2022 Khung ${hStr}-${hEndStr}h (${half}) \u2022 ${stateText}`;
+  }
+  function updateHoverInfo(d, s, val) {
+    const el = document.getElementById("schedule-hover-info");
+    if (el) el.textContent = formatSlotInfo(d, s, val);
+  }
+  function renderScheduleGrid() {
+    const table = document.getElementById("schedule-grid");
+    table.innerHTML = "";
+    const thead = document.createElement("tr");
+    thead.innerHTML = '<th style="width:44px;padding:4px 6px;text-align:center;background:#f8fafc;">Ng&#224;y</th>' +
+      Array.from({length:24}, (_,h) => {
+        const h1 = String(h).padStart(2,"0");
+        const h2 = String((h+1)%24).padStart(2,"0");
+        return `<th colspan="2" title="Khung gi&#7901; ${h1}:00 - ${h2}:00" style="width:44px;font-weight:600;text-align:center;border-left:2px solid #64748b;border-right:2px solid #64748b;padding:4px 2px;background:#f8fafc;white-space:nowrap;">${h1}-${h2}</th>`;
+      }).join("");
+    table.appendChild(thead);
+    let dragging = false, dragVal = 1;
+    window.onmouseup = () => { dragging = false; };
+    for (let d = 0; d < 7; d++) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td style="width:44px;font-weight:600;padding:2px 6px;text-align:center;background:#f8fafc;">${DAY_LABELS[d]}</td>`;
+      const k = String(d);
+      for (let s = 0; s < 48; s++) {
+        const td = document.createElement("td");
+        const applyState = (val) => {
+          scheduleState[k][s] = val;
+          td.style.background = val ? "#22c55e" : "#e2e8f0";
+          td.title = formatSlotInfo(d, s, val);
+          updateHoverInfo(d, s, val);
+          syncScheduleInput();
+        };
+        const borderLeft = (s % 2 === 0) ? "2px solid #64748b" : "1.5px solid #475569";
+        td.style.cssText = `width:22px;min-width:22px;max-width:22px;height:22px;border-top:1.5px solid #94a3b8;border-bottom:1.5px solid #94a3b8;border-right:1.5px solid #94a3b8;border-left:${borderLeft};cursor:pointer;background:${scheduleState[k][s]?"#22c55e":"#e2e8f0"};`;
+        td.title = formatSlotInfo(d, s, scheduleState[k][s]);
+        td.onmousedown = (e) => {
+          e.preventDefault();
+          dragging = true;
+          dragVal = scheduleState[k][s] ? 0 : 1;
+          applyState(dragVal);
+        };
+        td.onmouseenter = () => {
+          updateHoverInfo(d, s, scheduleState[k][s]);
+          if (!dragging) return;
+          applyState(dragVal);
+        };
+        tr.appendChild(td);
+      }
+      table.appendChild(tr);
+    }
+    syncScheduleInput();
+  }
+  function setAllSchedule(v) { for (let d=0; d<7; d++) scheduleState[String(d)] = Array(48).fill(v); renderScheduleGrid(); }
+  function setPresetSchool() {
+    for (let d=0; d<7; d++) {
+      const a = Array(48).fill(0);
+      for (let s=(d<5?36:16); s<42; s++) a[s] = 1;
+      scheduleState[String(d)] = a;
+    }
+    renderScheduleGrid();
+  }
+  renderScheduleGrid();
+</script>
+
+<button type="submit" class="primary">Lưu chính sách mới</button>
   </form>
 </div>
 
