@@ -46,7 +46,110 @@
       <label for="blocked_apps">Ứng dụng chặn (tên tiến trình, cách nhau bởi dấu phẩy)</label>
       <input id="blocked_apps" type="text" name="blocked_apps" value="{{ child.blocked_apps }}" />
     </div>
-    <button type="submit" class="primary">Lưu chính sách mới</button>
+    
+<div style="margin-top: 16px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
+    <label style="font-weight:600;margin:0;">
+      L&#7883;ch tu&#7847;n cho ph&#233;p s&#7917; d&#7909;ng (7&#215;48 &mdash; m&#7895;i &#244; 30 ph&#250;t, xanh = cho ph&#233;p, x&#225;m = kh&#243;a)
+    </label>
+    <span id="schedule-hover-info" style="font-size:12px;font-weight:600;color:#0f172a;background:#f1f5f9;padding:3px 8px;border-radius:6px;">
+      Di chu&#7897;t v&#224;o &#244; &#273;&#7875; xem khung gi&#7901;
+    </span>
+  </div>
+  <input type="hidden" name="schedule_7x48_json" id="schedule_7x48_json" />
+  <div style="margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
+    <button type="button" onclick="setAllSchedule(1)">Cho phép t&#7845;t c&#7843;</button>
+    <button type="button" onclick="setAllSchedule(0)">Khóa t&#7845;t c&#7843;</button>
+    <button type="button" onclick="setPresetSchool()">M&#7851;u gi&#7901; h&#7885;c (T2-T6: 18h-21h, T7-CN: 8h-21h)</button>
+  </div>
+  <div style="overflow-x: auto; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px;">
+    <table id="schedule-grid" style="border-collapse: collapse; table-layout: fixed; width: max-content; font-size: 11px;"></table>
+  </div>
+</div>
+<script>
+  const DAY_LABELS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
+  const INIT_SCHEDULE = {{ (child.schedule_7x48 | default({})) | tojson }};
+  let scheduleState = {};
+  for (let d = 0; d < 7; d++) {
+    const k = String(d);
+    scheduleState[k] = (Array.isArray(INIT_SCHEDULE[k]) && INIT_SCHEDULE[k].length === 48)
+      ? INIT_SCHEDULE[k].map(v => v ? 1 : 0) : Array(48).fill(1);
+  }
+  function syncScheduleInput() {
+    document.getElementById("schedule_7x48_json").value = JSON.stringify(scheduleState);
+  }
+  function formatSlotInfo(d, s, val) {
+    const h = Math.floor(s / 2);
+    const hEnd = (h + 1) % 24;
+    const hStr = String(h).padStart(2, "0");
+    const hEndStr = String(hEnd).padStart(2, "0");
+    const half = s % 2 === 0 ? `${hStr}:00-${hStr}:30` : `${hStr}:30-${hEndStr}:00`;
+    const stateText = val ? "Cho phép" : "Khóa";
+    return `${DAY_LABELS[d]} \u2022 Khung ${hStr}-${hEndStr}h (${half}) \u2022 ${stateText}`;
+  }
+  function updateHoverInfo(d, s, val) {
+    const el = document.getElementById("schedule-hover-info");
+    if (el) el.textContent = formatSlotInfo(d, s, val);
+  }
+  function renderScheduleGrid() {
+    const table = document.getElementById("schedule-grid");
+    table.innerHTML = "";
+    const thead = document.createElement("tr");
+    thead.innerHTML = '<th style="width:44px;padding:4px 6px;text-align:center;background:#f8fafc;">Ng&#224;y</th>' +
+      Array.from({length:24}, (_,h) => {
+        const h1 = String(h).padStart(2,"0");
+        const h2 = String((h+1)%24).padStart(2,"0");
+        return `<th colspan="2" title="Khung gi&#7901; ${h1}:00 - ${h2}:00" style="width:44px;font-weight:600;text-align:center;border-left:2px solid #64748b;border-right:2px solid #64748b;padding:4px 2px;background:#f8fafc;white-space:nowrap;">${h1}-${h2}</th>`;
+      }).join("");
+    table.appendChild(thead);
+    let dragging = false, dragVal = 1;
+    window.onmouseup = () => { dragging = false; };
+    for (let d = 0; d < 7; d++) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td style="width:44px;font-weight:600;padding:2px 6px;text-align:center;background:#f8fafc;">${DAY_LABELS[d]}</td>`;
+      const k = String(d);
+      for (let s = 0; s < 48; s++) {
+        const td = document.createElement("td");
+        const applyState = (val) => {
+          scheduleState[k][s] = val;
+          td.style.background = val ? "#22c55e" : "#e2e8f0";
+          td.title = formatSlotInfo(d, s, val);
+          updateHoverInfo(d, s, val);
+          syncScheduleInput();
+        };
+        const borderLeft = (s % 2 === 0) ? "2px solid #64748b" : "1.5px solid #475569";
+        td.style.cssText = `width:22px;min-width:22px;max-width:22px;height:22px;border-top:1.5px solid #94a3b8;border-bottom:1.5px solid #94a3b8;border-right:1.5px solid #94a3b8;border-left:${borderLeft};cursor:pointer;background:${scheduleState[k][s]?"#22c55e":"#e2e8f0"};`;
+        td.title = formatSlotInfo(d, s, scheduleState[k][s]);
+        td.onmousedown = (e) => {
+          e.preventDefault();
+          dragging = true;
+          dragVal = scheduleState[k][s] ? 0 : 1;
+          applyState(dragVal);
+        };
+        td.onmouseenter = () => {
+          updateHoverInfo(d, s, scheduleState[k][s]);
+          if (!dragging) return;
+          applyState(dragVal);
+        };
+        tr.appendChild(td);
+      }
+      table.appendChild(tr);
+    }
+    syncScheduleInput();
+  }
+  function setAllSchedule(v) { for (let d=0; d<7; d++) scheduleState[String(d)] = Array(48).fill(v); renderScheduleGrid(); }
+  function setPresetSchool() {
+    for (let d=0; d<7; d++) {
+      const a = Array(48).fill(0);
+      for (let s=(d<5?36:16); s<42; s++) a[s] = 1;
+      scheduleState[String(d)] = a;
+    }
+    renderScheduleGrid();
+  }
+  renderScheduleGrid();
+</script>
+
+<button type="submit" class="primary">Lưu chính sách mới</button>
   </form>
 </div>
 
@@ -164,10 +267,13 @@
     let remainingSec = {{ remaining_seconds | default(7200) }};
     let isOnline = {{ "true" if is_online else "false" }};
     let isPaused = {{ "true" if is_paused else "false" }};
-    let lastSyncedAt = Date.now();
+    let lastSyncedAt = isOnline ? Date.now() : 0;
     let justReconnectedAt = 0;
-    const ACTIVE_SYNC_WINDOW_MS = 1500;
-    const STALE_MS = 2500;
+    let isPolling = false;
+    let lastRenderedKey = "";
+
+    const ACTIVE_SYNC_WINDOW_MS = 2600;
+    const STALE_MS = 3500;
 
     const usedEl = document.getElementById("used-time-text");
     const countdownEl = document.getElementById("countdown-timer");
@@ -181,42 +287,50 @@
     }
 
     function isConnectionFresh() {
-      return isOnline && ((Date.now() - lastSyncedAt) <= STALE_MS);
+      return isOnline && lastSyncedAt > 0 && ((Date.now() - lastSyncedAt) <= STALE_MS);
     }
 
     function canCountNow() {
       if (Date.now() - justReconnectedAt < 2000) return false;
-      const syncFresh = (Date.now() - lastSyncedAt) <= ACTIVE_SYNC_WINDOW_MS;
-      return isOnline && syncFresh && !isPaused && remainingSec > 0;
+      const syncFresh = isOnline && lastSyncedAt > 0 && ((Date.now() - lastSyncedAt) <= ACTIVE_SYNC_WINDOW_MS);
+      return syncFresh && !isPaused && remainingSec > 0;
     }
 
     function renderTimer() {
       const onlineNow = isConnectionFresh();
+      const usedMin = Math.floor(usedSec / 60);
+      const hms = formatHMS(remainingSec);
 
-      if (usedEl) {
-        if (!onlineNow) {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (máy đang offline)`;
-        } else if (isPaused) {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút (đang tạm ngưng)`;
-        } else {
-          usedEl.textContent = `${Math.floor(usedSec / 60)} phút`;
-        }
-      }
+      const usedText = !onlineNow
+        ? `${usedMin} phút (máy đang offline)`
+        : isPaused
+          ? `${usedMin} phút (đang tạm ngưng)`
+          : `${usedMin} phút`;
 
+      const countdownText = !onlineNow
+        ? `${hms} (máy đang offline)`
+        : isPaused
+          ? `${hms} (đang tạm ngưng)`
+          : remainingSec > 0
+            ? hms
+            : "Hết giờ (00:00:00)";
+
+      const countdownColor = !onlineNow
+        ? "#94a3b8"
+        : isPaused
+          ? "#facc15"
+          : remainingSec <= 300
+            ? "#f87171"
+            : "#38bdf8";
+
+      const renderKey = `${usedText}|${countdownText}|${countdownColor}`;
+      if (renderKey === lastRenderedKey) return;
+      lastRenderedKey = renderKey;
+
+      if (usedEl) usedEl.textContent = usedText;
       if (countdownEl) {
-        if (!onlineNow) {
-          countdownEl.textContent = `${formatHMS(remainingSec)} (máy đang offline)`;
-          countdownEl.style.color = "#94a3b8";
-        } else if (isPaused) {
-          countdownEl.textContent = `${formatHMS(remainingSec)} (đang tạm ngưng)`;
-          countdownEl.style.color = "#facc15";
-        } else if (remainingSec > 0) {
-          countdownEl.textContent = formatHMS(remainingSec);
-          countdownEl.style.color = remainingSec <= 300 ? "#f87171" : "#38bdf8";
-        } else {
-          countdownEl.textContent = "Hết giờ (00:00:00)";
-          countdownEl.style.color = "#f87171";
-        }
+        countdownEl.textContent = countdownText;
+        countdownEl.style.color = countdownColor;
       }
     }
 
@@ -237,14 +351,14 @@
         if (typeof data.used_seconds === "number" && data.used_seconds > 0) {
           usedSec = Math.max(usedSec, data.used_seconds);
         }
-        if (typeof data.remaining_seconds === "number" && usedSec > 0) {
+        if (typeof data.remaining_seconds === "number" && data.remaining_seconds >= 0) {
           remainingSec = Math.min(remainingSec, data.remaining_seconds);
         }
         renderTimer();
         return;
       }
 
-      if (!wasFresh && nextOnline) {
+      if (!wasFresh) {
         justReconnectedAt = Date.now();
         if (typeof data.used_seconds === "number" && data.used_seconds >= 0) {
           usedSec = data.used_seconds;
@@ -280,8 +394,15 @@
     }, 1000);
 
     async function pollUsage() {
+      if (isPolling) return;
+      isPolling = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1800);
       try {
-        const res = await fetch("/api/usage-status", { cache: "no-store" });
+        const res = await fetch("/api/usage-status", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!res.ok) {
           isOnline = false;
           renderTimer();
@@ -293,11 +414,14 @@
       } catch (err) {
         isOnline = false;
         renderTimer();
+      } finally {
+        clearTimeout(timeoutId);
+        isPolling = false;
       }
     }
 
     pollUsage();
-    setInterval(pollUsage, 1000);
+    setInterval(pollUsage, 2500);
   })();
 </script>
 
@@ -308,6 +432,7 @@
   var reqBody = document.getElementById("requests-tbody");
   var evBody = document.getElementById("events-tbody");
   var logBody = document.getElementById("logs-tbody");
+  var isRefreshing = false;
 
   function esc(val) {
     return String(val == null ? "" : val)
@@ -375,13 +500,12 @@
   }
 
   function refreshFeeds() {
+    if (isRefreshing) return;
+    isRefreshing = true;
     fetch("/api/live-feeds", { cache: "no-store" })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
         if (!data || data.error) return;
-        if (typeof window.applyServerTimerState === "function") {
-          window.applyServerTimerState(data);
-        }
         if (blockedEl && typeof data.blocked_count === "number") {
           blockedEl.textContent = data.blocked_count;
         }
@@ -394,11 +518,14 @@
       })
       .catch(function (err) {
         console.error("Lỗi làm mới live-feeds:", err);
+      })
+      .finally(function () {
+        isRefreshing = false;
       });
   }
 
   refreshFeeds();
-  setInterval(refreshFeeds, 3000);
+  setInterval(refreshFeeds, 2500);
 })();
 </script>
 {% endblock %}
