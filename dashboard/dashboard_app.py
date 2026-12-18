@@ -93,8 +93,12 @@ def render_page(
     context: dict[str, Any],
     status_code: int = 200,
 ) -> HTMLResponse:
-    merged = {"request": request, **context}
-    return templates.TemplateResponse(template_name, merged, status_code=status_code)
+    return templates.TemplateResponse(
+        request,
+        template_name,
+        context=context,
+        status_code=status_code,
+    )
 
 
 def validate_password_strength(password: str) -> str | None:
