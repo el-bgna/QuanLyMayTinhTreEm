@@ -382,6 +382,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "daily_quota_weekend_min": weekend_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
+        "schedule_7x48": policy_data.get("schedule_7x48", {}) if policy_data else {},
     }
 
     return {
@@ -625,9 +626,8 @@ def update_policy(
                 f"/policy/{device_id}",
                 json={
                     "daily_limit_minutes": effective_limit,
-                    "schedule_7x48": {},
                     "schedule_7x48": json.loads(schedule_7x48_json or "{}") if schedule_7x48_json else {},
-                "blocked_domains": parse_csv_list(blocked_domains),
+                    "blocked_domains": parse_csv_list(blocked_domains),
                     "blocked_apps": parse_csv_list(blocked_apps),
                     "safesearch_enabled": True,
                 },
@@ -689,6 +689,7 @@ def delete_data(child_id: int, request: Request):
         return RedirectResponse("/login", status_code=302)
     return RedirectResponse("/dashboard", status_code=302)
 
+
 @app.post("/api/enroll-code")
 def create_enroll_code_for_user(request: Request):
     user = get_current_user(request)
@@ -724,6 +725,7 @@ def create_enroll_code_for_user(request: Request):
             return r_code.json()
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
+
 
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):
