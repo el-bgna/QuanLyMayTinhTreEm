@@ -27,6 +27,9 @@ DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe",
 IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
 INVENTORY_SYNC_INTERVAL_SEC = 15.0
+WARN_THRESHOLDS_SEC = (600, 300, 60)
+GRACE_PERIOD_SEC = 60.0
+LOCK_COOLDOWN_SEC = 10.0
 
 
 class LASTINPUTINFO(ctypes.Structure):
@@ -52,7 +55,6 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-
 def is_allowed_by_schedule(schedule_7x48, now_dt=None):
     if not isinstance(schedule_7x48, dict) or not schedule_7x48:
         return True
@@ -62,6 +64,7 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
         return True
     slot_idx = dt.hour * 2 + (1 if dt.minute >= 30 else 0)
     return bool(slots[slot_idx])
+
 
 def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
@@ -362,7 +365,7 @@ def _build_decision_notification(item: dict) -> tuple[str, str, int]:
     )
 
 
-def _normalize_learned_map(raw_map: object, blocked_names: Iterable[str], legacy_hashes: Iterable[str]) -> dict[str, list[str]]:
+def _normalize_learned_map(raw_map: object, blocked_names, legacy_hashes) -> dict[str, list[str]]:
     allowed = {str(n or "").strip().lower() for n in blocked_names if str(n or "").strip()}
     cleaned: dict[str, set[str]] = {}
     if isinstance(raw_map, dict):
@@ -378,6 +381,12 @@ def _normalize_learned_map(raw_map: object, blocked_names: Iterable[str], legacy
         for key in allowed:
             cleaned[key] = set(legacy)
     return {k: sorted(v) for k, v in sorted(cleaned.items()) if v}
+
+
+def _format_warn_label(mark_sec: int) -> str:
+    if mark_sec >= 60 and mark_sec % 60 == 0:
+        return f"{mark_sec // 60} phút"
+    return f"{mark_sec} giây"
 
 
 class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
@@ -636,6 +645,10 @@ def main() -> None:
     last_server_utc: str | None = None
     first_sync_done = False
     last_lock_mono = 0.0
+    grace_started_mono: float | None = None
+    warned_marks: set[int] = set()
+    warned_day = today_str()
+    last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
     last_inventory_sync = -INVENTORY_SYNC_INTERVAL_SEC
     sent_inventory_hashes: set[str] = set()
 
@@ -662,6 +675,11 @@ def main() -> None:
             last_wall_ts = now_wall
 
             today_key = today_str()
+            if today_key != warned_day:
+                warned_day = today_key
+                warned_marks.clear()
+                grace_started_mono = None
+
             prev_day = cfg.get("usage_date")
             if prev_day and str(prev_day) != today_key:
                 prev_day_str = str(prev_day)
@@ -772,6 +790,8 @@ def main() -> None:
                             pol = cfg.setdefault("policy", {})
                             cur_limit = int(pol.get("daily_limit_minutes", 120))
                             pol["daily_limit_minutes"] = cur_limit + added_mins
+                            warned_marks.clear()
+                            grace_started_mono = None
 
                         state_ref.setdefault("pending_notifications", []).append({
                             "id": rid,
@@ -878,17 +898,82 @@ def main() -> None:
             sched = pol.get("schedule_7x48") if isinstance(pol, dict) else {}
             sched_allowed = is_allowed_by_schedule(sched)
             limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
-            if (not sched_allowed) or (cfg["used_seconds"] >= limit_sec):
-                print("[agent] Da het thoi gian su dung trong ngay!")
+            if limit_sec != last_limit_sec:
+                last_limit_sec = limit_sec
+                warned_marks.clear()
+                grace_started_mono = None
+
+            remaining_sec = limit_sec - int(cfg["used_seconds"])
+            quota_exceeded = cfg["used_seconds"] >= limit_sec
+
+            if sched_allowed and not quota_exceeded:
+                grace_started_mono = None
+                for mark in WARN_THRESHOLDS_SEC:
+                    if remaining_sec <= mark and mark not in warned_marks:
+                        warned_marks.add(mark)
+                        label = _format_warn_label(mark)
+                        title = f"Sắp hết giờ sử dụng (còn {label})"
+                        msg = (
+                            f"Hạn mức hôm nay còn khoảng {max(1, remaining_sec)} giây. "
+                            f"Hãy lưu bài làm trước khi hệ thống khóa máy."
+                        )
+                        print(f"[agent] Canh bao quota: con {remaining_sec}s (moc {mark}s)")
+                        state_ref.setdefault("pending_notifications", []).append({
+                            "id": f"quota-warn-{mark}-{today_key}",
+                            "title": title,
+                            "message": msg,
+                        })
+                        recent = list(state_ref.get("recent_usage", []))
+                        recent.append(f"{datetime.now().strftime('%H:%M')} - Cảnh báo còn {label}")
+                        state_ref["recent_usage"] = recent[-30:]
+                        new_events.append({
+                            "idempotency_key": f"quota-warn-{device_id}-{today_key}-{limit_sec}-{mark}",
+                            "event_type": "quota_warning",
+                            "target": "screen_time",
+                            "occurred_at": utcnow_iso(),
+                            "detail": {"remaining_sec": max(0, remaining_sec), "threshold_sec": mark},
+                        })
+                        if not args.no_popup:
+                            show_transparent_block_popup(title, msg)
+
+            should_lock = False
+            if not sched_allowed:
+                should_lock = True
+                print("[agent] Ngoai khung gio cho phep theo lich 7x48!")
+            elif quota_exceeded:
+                if grace_started_mono is None:
+                    grace_started_mono = now_mono
+                    title = "Đã hết hạn mức — ân hạn 60 giây"
+                    msg = "Bạn đã dùng hết hạn mức hôm nay. Hệ thống sẽ khóa máy sau 60 giây để lưu bài."
+                    print("[agent] Het quota, bat dau khoang an han 60s...")
+                    state_ref.setdefault("pending_notifications", []).append({
+                        "id": f"quota-grace-{today_key}-{limit_sec}",
+                        "title": title,
+                        "message": msg,
+                    })
+                    if not args.no_popup:
+                        show_transparent_block_popup(title, msg)
+                elif now_mono - grace_started_mono >= GRACE_PERIOD_SEC:
+                    should_lock = True
+                    print("[agent] Het thoi gian an han 60s, tien hanh khoa may!")
+                else:
+                    rem_grace = max(1, int(GRACE_PERIOD_SEC - (now_mono - grace_started_mono)))
+                    print(f"[agent] Dang trong thoi gian an han: con {rem_grace}s truoc khi khoa.")
+
+            if should_lock:
                 enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
                 new_events.append({
                     "idempotency_key": f"quota-{today_str()}-{limit_sec}-{cfg['used_seconds'] // 60}",
                     "event_type": "daily_limit_reached",
                     "target": "screen_lock",
                     "occurred_at": utcnow_iso(),
-                    "detail": {"used_seconds": cfg["used_seconds"], "limit_seconds": limit_sec},
+                    "detail": {
+                        "used_seconds": cfg["used_seconds"],
+                        "limit_seconds": limit_sec,
+                        "schedule_allowed": sched_allowed,
+                    },
                 })
-                if os.name == "nt" and (now_mono - last_lock_mono >= 10):
+                if os.name == "nt" and (now_mono - last_lock_mono >= LOCK_COOLDOWN_SEC):
                     last_lock_mono = now_mono
                     subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
 
