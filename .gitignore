@@ -25,3 +25,12 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 dashboard/auth_store.json
+agent/config.json
+agent/*.bak
+server/ogk_server.db-shm
+server/ogk_server.db-wal
+
+agent/config.json
+agent/*.bak
+dashboard/auth_store.json
+server/ogk_server.db*

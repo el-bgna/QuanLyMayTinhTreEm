@@ -875,8 +875,10 @@ def main() -> None:
                 cfg["learned_app_map"] = app_blocker.learned_map_dict()
                 cfg["learned_app_hashes"] = app_blocker.learned_hashes()
 
+            sched = pol.get("schedule_7x48") if isinstance(pol, dict) else {}
+            sched_allowed = is_allowed_by_schedule(sched)
             limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
-            if cfg["used_seconds"] >= limit_sec:
+            if (not sched_allowed) or (cfg["used_seconds"] >= limit_sec):
                 print("[agent] Da het thoi gian su dung trong ngay!")
                 enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
                 new_events.append({
