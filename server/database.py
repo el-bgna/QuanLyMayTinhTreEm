@@ -1,7 +1,9 @@
+from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, declarative_base
 
-SQLALCHEMY_DATABASE_URL = "sqlite:///./server/ogk_server.db"
+BASE_DIR = Path(__file__).resolve().parent
+SQLALCHEMY_DATABASE_URL = f"sqlite:///{(BASE_DIR / 'ogk_server.db').as_posix()}"
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
