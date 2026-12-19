@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+from collections.abc import Iterable
 import platform
 import re
 import socket
@@ -874,6 +875,23 @@ def main() -> None:
             if learned_updated:
                 cfg["learned_app_map"] = app_blocker.learned_map_dict()
                 cfg["learned_app_hashes"] = app_blocker.learned_hashes()
+
+            schedule_allowed = is_allowed_by_schedule(pol.get("schedule_7x48"))
+            if not schedule_allowed:
+                now_dt = datetime.now()
+                slot_idx = now_dt.hour * 2 + (1 if now_dt.minute >= 30 else 0)
+                print(f"[agent] Ngoai khung gio cho phep (weekday={now_dt.weekday()}, slot={slot_idx})!")
+                enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
+                new_events.append({
+                    "idempotency_key": f"schedule-{today_str()}-{now_dt.weekday()}-{slot_idx}",
+                    "event_type": "schedule_blocked",
+                    "target": "screen_lock",
+                    "occurred_at": utcnow_iso(),
+                    "detail": {"weekday": now_dt.weekday(), "slot_idx": slot_idx},
+                })
+                if os.name == "nt" and (now_mono - last_lock_mono >= 10):
+                    last_lock_mono = now_mono
+                    subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
 
             limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
             if cfg["used_seconds"] >= limit_sec:
