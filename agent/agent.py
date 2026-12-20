@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 
 from app_blocker import AppBlocker, BlockActionResult
+from dns_proxy import LocalDNSProxy
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -481,7 +482,7 @@ def start_local_tray_bridge(
                 with cfg_lock:
                     enqueue_event_fn(
                         event_type="unlock_request",
-                        target=f"{target_val} | Ly do: {reason_raw}"[:200],
+                        target=target_val[:120],
                         duration_sec=0,
                     )
                     save_cfg_fn(cfg)
@@ -537,6 +538,7 @@ def main() -> None:
             "usage_by_date": {},
             "offline_queue": [],
             "notified_request_ids": [],
+            "last_wipe_nonce": None,
         }
         save_config(cfg)
         print(f"[agent] Enroll thanh cong! device_id={cfg['device_id']} | be={cfg['child_name']}")
@@ -604,6 +606,21 @@ def main() -> None:
         allowed_sha256=init_pol.get("allowed_app_hashes") or init_pol.get("allowed_sha256") or [],
         policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
     )
+
+    def on_dns_event(ev_type: str, domain: str) -> None:
+        with cfg_lock:
+            enqueue_event(ev_type, domain, duration_sec=0)
+
+    dns_proxy = LocalDNSProxy(
+        listen_host="127.0.0.1",
+        listen_port=53,
+        on_event=on_dns_event,
+    )
+    dns_proxy.update_policy(
+        init_pol.get("blocked_domains", []),
+        bool(init_pol.get("safesearch_enabled", True)),
+    )
+    dns_proxy.start()
 
     def enqueue_event(event_type: str, target: str, duration_sec: int = 0, detail: dict | None = None) -> None:
         ev = {
@@ -733,6 +750,30 @@ def main() -> None:
                     if server_time_utc:
                         last_server_utc = server_time_utc
 
+                    wipe_nonce = hb.get("wipe_nonce")
+                    if hb.get("wipe_requested") and wipe_nonce and wipe_nonce != cfg.get("last_wipe_nonce"):
+                        cfg["usage_by_date"] = {}
+                        cfg["used_seconds"] = 0
+                        cfg["offline_queue"] = []
+                        cfg["notified_request_ids"] = []
+                        cfg["learned_app_map"] = {}
+                        cfg["learned_app_hashes"] = []
+                        cfg["last_wipe_nonce"] = wipe_nonce
+                        new_events.clear()
+                        warned_marks.clear()
+                        grace_started_mono = None
+                        state_ref["recent_usage"] = []
+                        try:
+                            api_request(
+                                f"{server_url}/devices/{device_id}/wipe-ack",
+                                method="POST",
+                                payload={"wipe_nonce": wipe_nonce},
+                                token=token,
+                            )
+                            print(f"[agent] Da xoa du lieu cuc bo & ack wipe ({wipe_nonce}).")
+                        except Exception as exc:
+                            print(f"[agent] Chua ack wipe duoc: {exc}")
+
                     print(
                         f"[agent] Heartbeat OK | policy_v={current_ver} | "
                         f"used={cfg['used_seconds'] // 60}/{cfg['policy'].get('daily_limit_minutes', 120)}m"
@@ -759,6 +800,10 @@ def main() -> None:
                             cfg["learned_app_map"] = filtered_map
                             cfg["learned_app_hashes"] = sorted(active_learned)
                             apply_hosts_block(policy.get("blocked_domains", []))
+                            dns_proxy.update_policy(
+                                policy.get("blocked_domains", []),
+                                bool(policy.get("safesearch_enabled", True)),
+                            )
                             first_sync_done = True
                             print(
                                 f"[agent] Da dong bo policy v{cfg['policy_version']}: "
@@ -885,10 +930,7 @@ def main() -> None:
                     "detail": {
                         "action": "terminate",
                         "matched_by": dec.matched_by,
-                        "sha256": dec.sha256,
-                        "exe_path": dec.exe_path,
                         "terminated": res.terminated,
-                        "reason": dec.reason,
                     },
                 })
             if learned_updated:
