@@ -645,7 +645,7 @@ def start_local_tray_bridge(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
-    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.2.10:8000"))
+    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
     parser.add_argument("--enroll-code", default="", help="Ma ghep doi 8 ky tu tao tu Server")
     parser.add_argument("--interval", type=int, default=3, help="Chu ky heartbeat (giay)")
     parser.add_argument("--request-time", type=int, default=0, help="Gui yeu cau xin them N phut roi thoat")
