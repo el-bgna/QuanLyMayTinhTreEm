@@ -52,6 +52,7 @@ class Device(Base):
     os_version = Column(String(128), nullable=True)
     agent_version = Column(String(32), nullable=True)
     device_token = Column(String(128), unique=True, nullable=False)
+    wipe_pending_nonce = Column(String(64), nullable=True)
     current_policy_version = Column(Integer, default=0)
     agent_status = Column(String(32), default="offline")
     uptime_sec = Column(Integer, default=0)
@@ -60,6 +61,9 @@ class Device(Base):
 
     child = relationship("Child", back_populates="devices")
     policy = relationship("Policy", back_populates="device", uselist=False)
+
+    force_locked = Column(Boolean, default=False, nullable=False)
+    bonus_until = Column(DateTime(timezone=True), nullable=True)
 
 
 class Policy(Base):

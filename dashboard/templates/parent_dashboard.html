@@ -25,9 +25,39 @@
   </div>
 </div>
 
+<div class="card" style="padding: 12px 16px;">
+  <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+    <div>
+      <strong>Lệnh nhanh qua WebSocket</strong>
+      <span class="hint-text" style="margin-left: 8px;">Áp dụng tức thì cho {{ child.device_id }}</span>
+    </div>
+    <div class="cmd-bar" style="display:flex; gap:8px; flex-wrap:wrap; margin:0;">
+      <form method="post" action="/devices/{{ child.device_id }}/command" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="sync_policy">
+        <button type="submit" class="primary">Đồng bộ ngay (WS)</button>
+      </form>
+
+      <form method="post" action="/devices/{{ child.device_id }}/command" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="lock_now">
+        <button type="submit">Khóa máy ngay</button>
+      </form>
+
+      <form method="post" action="/devices/{{ child.device_id }}/command" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="unlock_now">
+        <input type="hidden" name="minutes" value="15">
+        <button type="submit">Mở khóa (+15 phút)</button>
+      </form>
+    </div>
+  </div>
+</div>
+
 <div class="card">
   <h3>Cấu hình hạn mức & danh sách chặn</h3>
   <form method="post" action="/children/{{ child.id }}/policy">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
     <div class="form-row">
       <div class="form-group">
         <label for="quota_weekday">Hạn mức ngày thường (phút)</label>
@@ -46,27 +76,144 @@
       <label for="blocked_apps">Ứng dụng chặn (tên tiến trình, cách nhau bởi dấu phẩy)</label>
       <input id="blocked_apps" type="text" name="blocked_apps" value="{{ child.blocked_apps }}" />
     </div>
-    
-<div style="margin-top: 16px;">
-  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
-    <label style="font-weight:600;margin:0;">
-      L&#7883;ch tu&#7847;n cho ph&#233;p s&#7917; d&#7909;ng (7&#215;48 &mdash; m&#7895;i &#244; 30 ph&#250;t, xanh = cho ph&#233;p, x&#225;m = kh&#243;a)
-    </label>
-    <span id="schedule-hover-info" style="font-size:12px;font-weight:600;color:#0f172a;background:#f1f5f9;padding:3px 8px;border-radius:6px;">
-      Di chu&#7897;t v&#224;o &#244; &#273;&#7875; xem khung gi&#7901;
-    </span>
-  </div>
-  <input type="hidden" name="schedule_7x48_json" id="schedule_7x48_json" />
-  <div style="margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
-    <button type="button" onclick="setAllSchedule(1)">Cho phép t&#7845;t c&#7843;</button>
-    <button type="button" onclick="setAllSchedule(0)">Khóa t&#7845;t c&#7843;</button>
-    <button type="button" onclick="setPresetSchool()">M&#7851;u gi&#7901; h&#7885;c (T2-T6: 18h-21h, T7-CN: 8h-21h)</button>
-  </div>
-  <div style="overflow-x: auto; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px;">
-    <table id="schedule-grid" style="border-collapse: collapse; table-layout: fixed; width: max-content; font-size: 11px;"></table>
+
+    <div style="margin-top: 16px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
+        <label style="font-weight:600;margin:0;">
+          Lịch tuần cho phép sử dụng (7×48 — mỗi ô 30 phút, xanh = cho phép, xám = khóa)
+        </label>
+        <span id="schedule-hover-info" style="font-size:12px;font-weight:600;color:#0f172a;background:#f1f5f9;padding:3px 8px;border-radius:6px;">
+          Di chuột vào ô để xem khung giờ
+        </span>
+      </div>
+      <input type="hidden" name="schedule_7x48_json" id="schedule_7x48_json" />
+      <div style="margin-bottom: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
+        <button type="button" onclick="setAllSchedule(1)">Cho phép tất cả</button>
+        <button type="button" onclick="setAllSchedule(0)">Khóa tất cả</button>
+        <button type="button" onclick="setPresetSchool()">Mẫu giờ học (T2-T6: 18h-21h, T7-CN: 8h-21h)</button>
+      </div>
+      <div style="overflow-x: auto; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px;">
+        <table id="schedule-grid" style="border-collapse: collapse; table-layout: fixed; width: max-content; font-size: 11px;"></table>
+      </div>
+    </div>
+
+    <button type="submit" class="primary" style="margin-top: 12px;">Lưu chính sách mới</button>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Yêu cầu từ bé ("Xin thêm giờ" / "Chặn nhầm")</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Loại</th>
+          <th>Nội dung</th>
+          <th>Trạng thái</th>
+          <th>Thao tác</th>
+        </tr>
+      </thead>
+      <tbody id="requests-tbody">
+        {% for r in requests %}
+        <tr>
+          <td>{{ r.req_type }}</td>
+          <td>{{ r.detail }}</td>
+          <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+          <td>
+            {% if r.status == "pending" %}
+            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+              <input type="hidden" name="decision" value="approved" />
+              <button type="submit" class="primary">Duyệt</button>
+            </form>
+            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+              <input type="hidden" name="decision" value="rejected" />
+              <button type="submit">Từ chối</button>
+            </form>
+            {% else %}
+            <span class="hint-text">Đã xử lý</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
   </div>
 </div>
+
+<div class="card">
+  <h3>Sự kiện hoạt động gần đây</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời điểm</th>
+          <th>Loại</th>
+          <th>Đối tượng</th>
+          <th>Thời lượng (giây)</th>
+        </tr>
+      </thead>
+      <tbody id="events-tbody">
+        {% for ev in events %}
+        <tr>
+          <td>{{ ev.ts.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ ev.type }}</td>
+          <td>{{ ev.subject }}</td>
+          <td>{{ ev.duration_sec }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Quyền riêng tư & Xóa dữ liệu</h3>
+  <p class="hint-text">Chỉ lưu siêu dữ liệu cần thiết; không lưu URL đầy đủ, nội dung tin nhắn hay ảnh chụp màn hình.</p>
+  <form method="post" action="/children/{{ child.id }}/delete-data"
+        onsubmit="return confirm('Xóa toàn bộ dữ liệu sử dụng của bé trên Server và Agent?');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
+  </form>
+</div>
+
+<div class="card">
+  <h3>Nhật ký thay đổi luật (Audit Log)</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Thời gian</th>
+          <th>Người đổi</th>
+          <th>IP</th>
+          <th>Mục</th>
+          <th>Cũ → Mới</th>
+        </tr>
+      </thead>
+      <tbody id="logs-tbody">
+        {% for log in logs %}
+        <tr>
+          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ log.actor }}</td>
+          <td>{{ log.ip_address }}</td>
+          <td>{{ log.field_changed }}</td>
+          <td>{{ log.old_value }} → {{ log.new_value }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
 <script>
+  const CSRF_TOKEN = {{ (csrf_token | default("")) | tojson }};
   const DAY_LABELS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
   const INIT_SCHEDULE = {{ (child.schedule_7x48 | default({})) | tojson }};
   let scheduleState = {};
@@ -85,7 +232,7 @@
     const hEndStr = String(hEnd).padStart(2, "0");
     const half = s % 2 === 0 ? `${hStr}:00-${hStr}:30` : `${hStr}:30-${hEndStr}:00`;
     const stateText = val ? "Cho phép" : "Khóa";
-    return `${DAY_LABELS[d]} \u2022 Khung ${hStr}-${hEndStr}h (${half}) \u2022 ${stateText}`;
+    return `${DAY_LABELS[d]} • Khung ${hStr}-${hEndStr}h (${half}) • ${stateText}`;
   }
   function updateHoverInfo(d, s, val) {
     const el = document.getElementById("schedule-hover-info");
@@ -95,11 +242,11 @@
     const table = document.getElementById("schedule-grid");
     table.innerHTML = "";
     const thead = document.createElement("tr");
-    thead.innerHTML = '<th style="width:44px;padding:4px 6px;text-align:center;background:#f8fafc;">Ng&#224;y</th>' +
+    thead.innerHTML = '<th style="width:44px;padding:4px 6px;text-align:center;background:#f8fafc;">Ngày</th>' +
       Array.from({length:24}, (_,h) => {
         const h1 = String(h).padStart(2,"0");
         const h2 = String((h+1)%24).padStart(2,"0");
-        return `<th colspan="2" title="Khung gi&#7901; ${h1}:00 - ${h2}:00" style="width:44px;font-weight:600;text-align:center;border-left:2px solid #64748b;border-right:2px solid #64748b;padding:4px 2px;background:#f8fafc;white-space:nowrap;">${h1}-${h2}</th>`;
+        return `<th colspan="2" title="Khung giờ ${h1}:00 - ${h2}:00" style="width:44px;font-weight:600;text-align:center;border-left:2px solid #64748b;border-right:2px solid #64748b;padding:4px 2px;background:#f8fafc;white-space:nowrap;">${h1}-${h2}</th>`;
       }).join("");
     table.appendChild(thead);
     let dragging = false, dragVal = 1;
@@ -148,118 +295,6 @@
   }
   renderScheduleGrid();
 </script>
-
-<button type="submit" class="primary">Lưu chính sách mới</button>
-  </form>
-</div>
-
-<div class="card">
-  <h3>Yêu cầu từ bé ("Xin thêm giờ" / "Chặn nhầm")</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Loại</th>
-          <th>Nội dung</th>
-          <th>Trạng thái</th>
-          <th>Thao tác</th>
-        </tr>
-      </thead>
-      <tbody id="requests-tbody">
-        {% for r in requests %}
-        <tr>
-          <td>{{ r.req_type }}</td>
-          <td>{{ r.detail }}</td>
-          <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
-          <td>
-            {% if r.status == "pending" %}
-            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
-              <input type="hidden" name="decision" value="approved" />
-              <button type="submit" class="primary">Duyệt</button>
-            </form>
-            <form method="post" action="/requests/{{ r.id }}/decide" style="display:inline;">
-              <input type="hidden" name="decision" value="rejected" />
-              <button type="submit">Từ chối</button>
-            </form>
-            {% else %}
-            <span class="hint-text">Đã xử lý</span>
-            {% endif %}
-          </td>
-        </tr>
-        {% else %}
-        <tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<div class="card">
-  <h3>Sự kiện hoạt động gần đây</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Thời điểm</th>
-          <th>Loại</th>
-          <th>Đối tượng</th>
-          <th>Thời lượng (giây)</th>
-        </tr>
-      </thead>
-      <tbody id="events-tbody">
-        {% for ev in events %}
-        <tr>
-          <td>{{ ev.ts.strftime("%d/%m %H:%M") }}</td>
-          <td>{{ ev.type }}</td>
-          <td>{{ ev.subject }}</td>
-          <td>{{ ev.duration_sec }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<div class="card">
-  <h3>Nhật ký thay đổi luật (Audit Log)</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Thời gian</th>
-          <th>Người đổi</th>
-          <th>IP</th>
-          <th>Mục</th>
-          <th>Cũ → Mới</th>
-        </tr>
-      </thead>
-      <tbody id="logs-tbody">
-        {% for log in logs %}
-        <tr>
-          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
-          <td>{{ log.actor }}</td>
-          <td>{{ log.ip_address }}</td>
-          <td>{{ log.field_changed }}</td>
-          <td>{{ log.old_value }} → {{ log.new_value }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<div class="card">
-  <h3>Quyền riêng tư & Xóa dữ liệu</h3>
-  <p class="hint-text">Chỉ lưu siêu dữ liệu cần thiết; không lưu URL đầy đủ, nội dung tin nhắn hay ảnh chụp màn hình.</p>
-  <form method="post" action="/children/{{ child.id }}/delete-data"
-        onsubmit="return confirm('Xóa toàn bộ dữ liệu sử dụng của bé?');">
-    <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
-  </form>
-</div>
 
 <script>
   (() => {
@@ -427,6 +462,7 @@
 
 <script>
 (function () {
+  var csrfToken = {{ (csrf_token | default("")) | tojson }};
   var blockedEl = document.getElementById("blocked-count-text");
   var quotaEl = document.getElementById("quota-weekday-text");
   var reqBody = document.getElementById("requests-tbody");
@@ -443,8 +479,8 @@
   }
 
   function paintRequests(items) {
-    if (!reqBody) return;
-    if (!Array.isArray(items) || !items.length) {
+    if (!reqBody || !Array.isArray(items)) return;
+    if (!items.length) {
       reqBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có yêu cầu nào.</td></tr>';
       return;
     }
@@ -453,10 +489,12 @@
       var r = items[i];
       var act = r.status === "pending"
         ? '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+            '<input type="hidden" name="csrf_token" value="' + esc(csrfToken) + '" />' +
             '<input type="hidden" name="decision" value="approved" />' +
             '<button type="submit" class="primary">Duyệt</button>' +
           '</form> ' +
           '<form method="post" action="/requests/' + esc(r.id) + '/decide" style="display:inline;">' +
+            '<input type="hidden" name="csrf_token" value="' + esc(csrfToken) + '" />' +
             '<input type="hidden" name="decision" value="rejected" />' +
             '<button type="submit">Từ chối</button>' +
           '</form>'
@@ -469,8 +507,8 @@
   }
 
   function paintEvents(items) {
-    if (!evBody) return;
-    if (!Array.isArray(items) || !items.length) {
+    if (!evBody || !Array.isArray(items)) return;
+    if (!items.length) {
       evBody.innerHTML = '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu sự kiện.</td></tr>';
       return;
     }
@@ -484,8 +522,8 @@
   }
 
   function paintLogs(items) {
-    if (!logBody) return;
-    if (!Array.isArray(items) || !items.length) {
+    if (!logBody || !Array.isArray(items)) return;
+    if (!items.length) {
       logBody.innerHTML = '<tr><td colspan="5" class="hint-text">Chưa có nhật ký thay đổi.</td></tr>';
       return;
     }
@@ -502,7 +540,7 @@
   function refreshFeeds() {
     if (isRefreshing) return;
     isRefreshing = true;
-    fetch("/api/live-feeds", { cache: "no-store" })
+    fetch("/api/live-feeds?_t=" + Date.now(), { cache: "no-store" })
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
         if (!data || data.error) return;
@@ -525,7 +563,7 @@
   }
 
   refreshFeeds();
-  setInterval(refreshFeeds, 2500);
+  setInterval(refreshFeeds, 1500);
 })();
 </script>
 {% endblock %}

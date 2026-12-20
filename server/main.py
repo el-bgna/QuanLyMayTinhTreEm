@@ -2,11 +2,16 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import string
+import threading
+import time
+from urllib.parse import urlparse
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -15,13 +20,12 @@ from sqlalchemy.orm import Session
 from server import models
 from server.database import Base, SessionLocal, engine
 
-# Khởi tạo file database khi server chạy
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title="OGK-Server API",
     description="Hệ thống hỗ trợ quản lý sử dụng máy tính của trẻ em - Minh bạch & Đồng hành",
-    version="0.1.0",
+    version="0.3.0",
 )
 
 app.add_middleware(
@@ -32,8 +36,47 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-POLICY_HMAC_SECRET = "ogk_dev_secret_key_change_in_prod"
+POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
+RETENTION_DAYS = 90
 bearer_scheme = HTTPBearer(auto_error=False)
+
+ALLOWED_COMMAND_ACTIONS = {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}
+
+ALLOWED_EVENT_TYPES = {
+    "app_start",
+    "app_stop",
+    "domain_query",
+    "blocked_app",
+    "blocked_domain",
+    "quota_warning",
+    "locked",
+    "unlock_request",
+    "override_granted",
+    "policy_tamper_rejected",
+    "policy_rollback_rejected",
+    "command_acked",
+}
+EVENT_TYPE_ALIAS = {
+    "app_blocked": "blocked_app",
+    "daily_limit_reached": "locked",
+    "active_session": "app_start",
+}
+MULTI_PART_TLDS = {"co.uk", "com.vn", "edu.vn", "gov.vn", "net.vn", "org.vn", "com.au"}
+
+BONUS_EPOCH_BY_DEVICE: dict[str, int] = {}
+BONUS_EPOCH_LOCK = threading.Lock()
+
+
+def _next_bonus_epoch(device_id: str) -> int:
+    with BONUS_EPOCH_LOCK:
+        val = BONUS_EPOCH_BY_DEVICE.get(device_id, 0) + 1
+        BONUS_EPOCH_BY_DEVICE[device_id] = val
+        return val
+
+
+def _current_bonus_epoch(device_id: str) -> int:
+    with BONUS_EPOCH_LOCK:
+        return BONUS_EPOCH_BY_DEVICE.get(device_id, 0)
 
 
 def utcnow() -> datetime:
@@ -48,20 +91,23 @@ def get_db():
         db.close()
 
 
+def verify_device_token_str(db: Session, device_id: str, token: str | None) -> models.Device:
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    clean = (token or "").strip()
+    if not clean or not hmac.compare_digest(device.device_token or "", clean):
+        raise HTTPException(status_code=401, detail="Invalid device token")
+    return device
+
+
 def verify_device_token(
     db: Session,
     device_id: str,
     credentials: HTTPAuthorizationCredentials | None,
 ) -> models.Device:
-    device = db.query(models.Device).filter(models.Device.id == device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
-    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials:
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = credentials.credentials.strip()
-    if not hmac.compare_digest(device.device_token or "", token):
-        raise HTTPException(status_code=401, detail="Invalid device token")
-    return device
+    token = credentials.credentials if (credentials and credentials.scheme.lower() == "bearer") else None
+    return verify_device_token_str(db, device_id, token)
 
 
 def generate_enroll_code(length: int = 8) -> str:
@@ -72,6 +118,139 @@ def generate_enroll_code(length: int = 8) -> str:
 def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
     raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
     return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+class AgentWSManager:
+    def __init__(self) -> None:
+        self._sockets: dict[str, WebSocket] = {}
+        self._pending_cmds: dict[str, list[dict]] = {}
+        self._acks: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    async def connect(self, device_id: str, ws: WebSocket) -> None:
+        await ws.accept()
+        with self._lock:
+            self._sockets[device_id] = ws
+            queued = list(self._pending_cmds.get(device_id, []))
+            self._pending_cmds[device_id] = []
+        for cmd in queued:
+            try:
+                wire = {k: v for k, v in cmd.items() if not k.startswith("_")}
+                await ws.send_text(json.dumps(wire, ensure_ascii=False))
+            except Exception:
+                break
+
+    def disconnect(self, device_id: str, ws: WebSocket | None = None) -> None:
+        with self._lock:
+            cur = self._sockets.get(device_id)
+            if ws is None or cur is ws:
+                self._sockets.pop(device_id, None)
+
+    def record_ack(self, device_id: str, cmd_id: str, action: str, status: str, latency_ms: float | None = None) -> None:
+        with self._lock:
+            self._acks[cmd_id] = {
+                "device_id": device_id,
+                "cmd_id": cmd_id,
+                "action": action,
+                "status": status,
+                "latency_ms": latency_ms,
+                "acked_at": utcnow().isoformat(),
+            }
+
+    def get_ack(self, cmd_id: str) -> dict | None:
+        with self._lock:
+            return self._acks.get(cmd_id)
+
+    async def push_command(self, device_id: str, action: str, payload: dict | None = None) -> dict:
+        cmd_id = f"cmd_{uuid.uuid4().hex[:12]}"
+        sent_at = time.monotonic()
+        msg = {
+            "type": "cmd",
+            "cmd_id": cmd_id,
+            "device_id": device_id,
+            "action": action,
+            "payload": payload or {},
+            "sent_at_utc": utcnow().isoformat(),
+            "_sent_mono": sent_at,
+        }
+        with self._lock:
+            ws = self._sockets.get(device_id)
+            if ws is None:
+                self._pending_cmds.setdefault(device_id, []).append(msg)
+                return {"cmd_id": cmd_id, "delivered": "queued_offline"}
+        try:
+            wire = {k: v for k, v in msg.items() if not k.startswith("_")}
+            await ws.send_text(json.dumps(wire, ensure_ascii=False))
+            return {"cmd_id": cmd_id, "delivered": "ws_pushed"}
+        except Exception:
+            with self._lock:
+                self._pending_cmds.setdefault(device_id, []).append(msg)
+            return {"cmd_id": cmd_id, "delivered": "queued_retry"}
+
+
+ws_manager = AgentWSManager()
+
+
+def to_registrable_domain(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if "://" in s:
+        s = urlparse(s).netloc or s
+    s = s.split("/")[0].split("?")[0].split("#")[0].split(":")[0].strip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    parts = [p for p in s.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail2 = ".".join(parts[-2:])
+    if tail2 in MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def sanitize_event(raw_type: str, raw_target: str | None) -> tuple[str, str]:
+    ev_type = EVENT_TYPE_ALIAS.get((raw_type or "").strip(), (raw_type or "").strip())
+    if ev_type not in ALLOWED_EVENT_TYPES:
+        ev_type = "domain_query" if "." in (raw_target or "") else "app_start"
+
+    subj = (raw_target or "").split("|", 1)[0].strip()
+    if ev_type in {"domain_query", "blocked_domain"}:
+        subj = to_registrable_domain(subj)[:120]
+    elif ev_type in {"app_start", "app_stop", "blocked_app"}:
+        base = re.split(r"[\\/]", subj)[-1].lower()
+        subj = re.sub(r"[^a-z0-9._-]", "", base)[:120] or "unknown.exe"
+    else:
+        subj = re.sub(r"[\r\n\t]+", " ", subj)[:120]
+    return ev_type, subj
+
+
+def purge_expired_events(db: Session) -> int:
+    cutoff = utcnow() - timedelta(days=RETENTION_DAYS)
+    deleted = (
+        db.query(models.EventLog)
+        .filter(models.EventLog.occurred_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.add(
+            models.AuditLog(
+                actor="system_retention",
+                action="purge_events_90d",
+                target="event_logs",
+                detail_json=json.dumps({"deleted_count": deleted, "retention_days": RETENTION_DAYS}),
+            )
+        )
+        db.commit()
+    return deleted
+
+
+def _retention_worker():
+    while True:
+        time.sleep(3600)
+        db = SessionLocal()
+        try:
+            purge_expired_events(db)
+        finally:
+            db.close()
 
 
 @app.on_event("startup")
@@ -91,8 +270,11 @@ def seed_initial_data():
             db.add(child)
             db.commit()
             db.refresh(child)
+
+        purge_expired_events(db)
     finally:
         db.close()
+    threading.Thread(target=_retention_worker, daemon=True).start()
 
 
 class CreateEnrollCodeRequest(BaseModel):
@@ -112,6 +294,10 @@ class HeartbeatRequest(BaseModel):
     uptime_sec: int = 0
     agent_status: str = "running"
     is_idle: bool = False
+
+
+class WipeAckRequest(BaseModel):
+    wipe_nonce: str
 
 
 class EventItem(BaseModel):
@@ -143,9 +329,142 @@ class PolicyUpdateRequest(BaseModel):
 
 
 class RequestDecisionBody(BaseModel):
-    decision: str  # "approved" | "rejected"
+    decision: str
     extra_minutes: int = 0
     note: str | None = None
+
+
+class RegisterParentRequest(BaseModel):
+    email: str
+    password_hash: str
+    child_name: str
+
+
+class CommandDispatchRequest(BaseModel):
+    action: str
+    payload: dict = {}
+
+
+@app.websocket("/ws/agent/{device_id}")
+async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
+    token = websocket.query_params.get("token", "")
+    db = SessionLocal()
+    try:
+        device = verify_device_token_str(db, device_id, token)
+        device.last_seen = utcnow()
+        device.agent_status = "online"
+        db.commit()
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
+    finally:
+        db.close()
+
+    await ws_manager.connect(device_id, websocket)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            if data.get("type") == "ack":
+                cmd_id = str(data.get("cmd_id") or "")
+                action = str(data.get("action") or "")
+                status = str(data.get("status") or "ok")
+                sent_utc = data.get("sent_at_utc")
+                latency_ms = None
+                if sent_utc:
+                    try:
+                        dt_sent = datetime.fromisoformat(str(sent_utc).replace("Z", "+00:00"))
+                        latency_ms = round((utcnow() - dt_sent).total_seconds() * 1000.0, 1)
+                    except Exception:
+                        pass
+                ws_manager.record_ack(device_id, cmd_id, action, status, latency_ms)
+    except WebSocketDisconnect:
+        ws_manager.disconnect(device_id, websocket)
+
+
+@app.post("/commands/{device_id}")
+async def dispatch_command(device_id: str, payload: CommandDispatchRequest, db: Session = Depends(get_db)):
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if payload.action not in ALLOWED_COMMAND_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported command action")
+
+    now = utcnow()
+    extra = dict(payload.payload or {})
+    audit_detail: dict = {"action": payload.action}
+    policy_changed_version: int | None = None
+
+    if payload.action == "wipe":
+        nonce = device.wipe_pending_nonce or f"wipe_{uuid.uuid4().hex[:16]}"
+        device.wipe_pending_nonce = nonce
+        extra["wipe_nonce"] = nonce
+    elif payload.action == "lock_now":
+        device.force_locked = True
+        device.bonus_until = None
+        _next_bonus_epoch(device_id)
+        extra["force_locked"] = True
+        audit_detail["force_locked"] = True
+    elif payload.action in {"unlock_now", "add_15m"}:
+        unlock_mins = max(1, min(int(extra.get("minutes", 15) or 15), 120))
+        epoch = _next_bonus_epoch(device_id)
+        device.force_locked = False
+        device.bonus_until = None
+
+        policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+        if policy:
+            domains = json.loads(policy.blocked_domains_json or "[]")
+            policy.daily_limit_minutes = max(0, int(policy.daily_limit_minutes) + unlock_mins)
+            policy.policy_version = int(policy.policy_version) + 1
+            policy.signature = sign_policy_payload(
+                device_id,
+                policy.policy_version,
+                policy.daily_limit_minutes,
+                domains,
+            )
+            policy.updated_at = now
+            policy_changed_version = policy.policy_version
+            extra["daily_limit_minutes"] = policy.daily_limit_minutes
+            extra["policy_version"] = policy.policy_version
+            audit_detail["daily_limit_minutes"] = policy.daily_limit_minutes
+            audit_detail["policy_version"] = policy.policy_version
+
+        extra["minutes"] = unlock_mins
+        extra["bonus_epoch"] = epoch
+        audit_detail["extra_minutes"] = unlock_mins
+        audit_detail["bonus_epoch"] = epoch
+    elif payload.action == "sync_policy":
+        device.bonus_until = None
+        device.force_locked = False
+        _next_bonus_epoch(device_id)
+
+    res = await ws_manager.push_command(device_id, payload.action, extra)
+    print(f"[server][CMD] device={device_id} action={payload.action} -> {res}")
+    db.add(
+        models.AuditLog(
+            actor="parent_dashboard",
+            action=f"ws_cmd_{payload.action}",
+            target=device_id,
+            detail_json=json.dumps({**res, **audit_detail}),
+        )
+    )
+    db.commit()
+
+    if policy_changed_version is not None:
+        await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy_changed_version})
+
+    return {"ok": True, "device_id": device_id, **res}
+
+
+@app.get("/commands/ack/{cmd_id}")
+def get_command_ack(cmd_id: str):
+    ack = ws_manager.get_ack(cmd_id)
+    if not ack:
+        return {"acked": False, "cmd_id": cmd_id}
+    return {"acked": True, **ack}
 
 
 @app.get("/health")
@@ -198,6 +517,7 @@ def enroll_device(payload: EnrollRequest, db: Session = Depends(get_db)):
 
     device_id = f"dev_{uuid.uuid4().hex[:12]}"
     device_token = f"tok_{secrets.token_urlsafe(24)}"
+    init_sig = sign_policy_payload(device_id, 1, 120, [])
 
     device = models.Device(
         id=device_id,
@@ -218,7 +538,7 @@ def enroll_device(payload: EnrollRequest, db: Session = Depends(get_db)):
         blocked_domains_json=json.dumps([]),
         blocked_apps_json=json.dumps([]),
         safesearch_enabled=True,
-        signature="dev_sig_v1",
+        signature=init_sig,
     )
     code_row.used = True
 
@@ -251,6 +571,14 @@ def device_heartbeat(
 
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
     latest_policy_version = policy.policy_version if policy else 1
+    wipe_nonce = device.wipe_pending_nonce
+
+    bonus_until = device.bonus_until
+    if bonus_until and bonus_until.tzinfo is None:
+        bonus_until = bonus_until.replace(tzinfo=timezone.utc)
+    bonus_active = bool(bonus_until and bonus_until > now and not device.force_locked)
+    if not bonus_active and device.bonus_until is not None:
+        device.bonus_until = None
 
     db.commit()
     return {
@@ -259,7 +587,97 @@ def device_heartbeat(
         "latest_policy_version": latest_policy_version,
         "need_sync": payload.policy_version < latest_policy_version,
         "is_idle": payload.is_idle,
+        "force_locked": bool(device.force_locked),
+        "bonus_active": bonus_active,
+        "bonus_until": bonus_until.isoformat() if bonus_active and bonus_until else None,
+        "bonus_epoch": _current_bonus_epoch(device.id) if bonus_active else 0,
+        "wipe_requested": bool(wipe_nonce),
+        "wipe_nonce": wipe_nonce,
         "pending_commands": [],
+    }
+
+
+@app.post("/devices/{device_id}/wipe-ack")
+def ack_device_wipe(
+    device_id: str,
+    payload: WipeAckRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    device = verify_device_token(db, device_id, credentials)
+    if device.wipe_pending_nonce and device.wipe_pending_nonce == payload.wipe_nonce:
+        device.wipe_pending_nonce = None
+        db.add(
+            models.AuditLog(
+                actor=device_id,
+                action="agent_wipe_acked",
+                target=device_id,
+                detail_json=json.dumps({"wipe_nonce": payload.wipe_nonce}),
+            )
+        )
+        db.commit()
+    return {"ok": True}
+
+
+@app.delete("/children/{child_id}/data")
+def delete_child_data(
+    child_id: int,
+    request: Request,
+    parent_email: str | None = None,
+    db: Session = Depends(get_db),
+):
+    child = db.query(models.Child).filter(models.Child.id == child_id).first()
+    if not child:
+        raise HTTPException(status_code=404, detail="Child not found")
+
+    if parent_email:
+        parent = db.query(models.Parent).filter(models.Parent.email == parent_email.strip().lower()).first()
+        if not parent or child.parent_id != parent.id:
+            raise HTTPException(status_code=403, detail="Forbidden")
+
+    devices = db.query(models.Device).filter(models.Device.child_id == child.id).all()
+    device_ids = [d.id for d in devices]
+    nonce = f"wipe_{uuid.uuid4().hex[:16]}"
+
+    deleted_events = 0
+    deleted_requests = 0
+    if device_ids:
+        deleted_events = (
+            db.query(models.EventLog)
+            .filter(models.EventLog.device_id.in_(device_ids))
+            .delete(synchronize_session=False)
+        )
+        deleted_requests = (
+            db.query(models.AccessRequest)
+            .filter(models.AccessRequest.device_id.in_(device_ids))
+            .delete(synchronize_session=False)
+        )
+        for d in devices:
+            d.wipe_pending_nonce = nonce
+            d.bonus_until = None
+            d.force_locked = False
+            _next_bonus_epoch(d.id)
+
+    db.add(
+        models.AuditLog(
+            actor=parent_email or "parent1",
+            action="delete_child_data",
+            target=f"child:{child.id}",
+            detail_json=json.dumps({
+                "ip": request.client.host if request.client else "unknown",
+                "deleted_events": deleted_events,
+                "deleted_requests": deleted_requests,
+                "wipe_nonce": nonce,
+            }),
+        )
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "child_id": child.id,
+        "deleted_events": deleted_events,
+        "deleted_requests": deleted_requests,
+        "wipe_nonce": nonce,
     }
 
 
@@ -269,15 +687,20 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
 
+    domains = json.loads(policy.blocked_domains_json or "[]")
+    sig = policy.signature
+    if not sig or sig == "unsigned" or sig.startswith("dev_sig_"):
+        sig = sign_policy_payload(policy.device_id, policy.policy_version, policy.daily_limit_minutes, domains)
+
     return {
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
         "schedule_7x48": json.loads(policy.schedule_7x48_json or "{}"),
-        "blocked_domains": json.loads(policy.blocked_domains_json or "[]"),
+        "blocked_domains": domains,
         "blocked_apps": json.loads(policy.blocked_apps_json or "[]"),
         "safesearch_enabled": policy.safesearch_enabled,
-        "signature": policy.signature,
+        "signature": sig,
     }
 
 
@@ -288,6 +711,8 @@ def ingest_events(
     db: Session = Depends(get_db),
 ):
     verify_device_token(db, payload.device_id, credentials)
+    policy = db.query(models.Policy).filter(models.Policy.device_id == payload.device_id).first()
+    policy_id = str(policy.policy_version) if policy else "1"
 
     accepted = 0
     deduplicated = 0
@@ -302,12 +727,22 @@ def ingest_events(
             deduplicated += 1
             continue
 
+        norm_type, norm_subject = sanitize_event(item.event_type, item.target)
+        detail = item.detail if isinstance(item.detail, dict) else {}
+        safe_detail = {
+            "duration_sec": max(0, int(detail.get("duration_sec", 0) or 0)),
+            "policy_id": policy_id,
+        }
+        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms"):
+            if k in detail:
+                safe_detail[k] = detail[k]
+
         row = models.EventLog(
             device_id=payload.device_id,
             idempotency_key=item.idempotency_key,
-            event_type=item.event_type,
-            target=item.target,
-            detail_json=json.dumps(item.detail),
+            event_type=norm_type,
+            target=norm_subject,
+            detail_json=json.dumps(safe_detail),
             occurred_at=item.occurred_at,
         )
         db.add(row)
@@ -324,7 +759,6 @@ def create_access_request(
     db: Session = Depends(get_db),
 ):
     verify_device_token(db, payload.device_id, credentials)
-
     req = models.AccessRequest(
         device_id=payload.device_id,
         request_type=payload.request_type,
@@ -381,6 +815,8 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
             "current_policy_version": d.current_policy_version,
             "agent_status": d.agent_status,
             "uptime_sec": d.uptime_sec,
+            "force_locked": bool(d.force_locked),
+            "bonus_until": d.bonus_until.isoformat() if d.bonus_until else None,
             "last_seen": d.last_seen.isoformat() if d.last_seen else None,
         }
         for d in rows
@@ -425,6 +861,7 @@ def list_audit_logs(target: str | None = None, limit: int = 50, db: Session = De
         for log in rows
     ]
 
+
 @app.get("/children")
 def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
     query = db.query(models.Child)
@@ -445,49 +882,61 @@ def list_children(parent_email: str | None = None, db: Session = Depends(get_db)
         for c in rows
     ]
 
+
 @app.put("/policy/{device_id}")
-def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
+async def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
 
     next_version = policy.policy_version + 1
-    clean_domains = [d.strip().lower() for d in payload.blocked_domains if d.strip()]
-    clean_apps = [a.strip() for a in payload.blocked_apps if a.strip()]
+    clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d.strip()]
+    clean_apps = [a.strip().lower() for a in payload.blocked_apps if a.strip()]
+    new_limit = max(0, int(payload.daily_limit_minutes))
+    sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
 
     policy.policy_version = next_version
-    policy.daily_limit_minutes = payload.daily_limit_minutes
+    policy.daily_limit_minutes = new_limit
     policy.schedule_7x48_json = json.dumps(payload.schedule_7x48)
     policy.blocked_domains_json = json.dumps(clean_domains)
     policy.blocked_apps_json = json.dumps(clean_apps)
     policy.safesearch_enabled = payload.safesearch_enabled
-    policy.signature = sign_policy_payload(device_id, next_version, payload.daily_limit_minutes, clean_domains)
+    policy.signature = sig
     policy.updated_at = utcnow()
 
-    audit = models.AuditLog(
-        actor="parent1",
-        action="update_policy",
-        target=device_id,
-        detail_json=json.dumps({"policy_version": next_version, "daily_limit_minutes": payload.daily_limit_minutes}),
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    if device:
+        device.bonus_until = None
+        device.force_locked = False
+    _next_bonus_epoch(device_id)
+
+    db.add(
+        models.AuditLog(
+            actor="parent1",
+            action="update_policy",
+            target=device_id,
+            detail_json=json.dumps({"policy_version": next_version, "daily_limit_minutes": new_limit}),
+        )
     )
-    db.add(audit)
     db.commit()
     db.refresh(policy)
+
+    await ws_manager.push_command(device_id, "sync_policy", {"policy_version": next_version})
 
     return {
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
         "schedule_7x48": json.loads(policy.schedule_7x48_json or "{}"),
-        "blocked_domains": json.loads(policy.blocked_domains_json or "[]"),
-        "blocked_apps": json.loads(policy.blocked_apps_json or "[]"),
+        "blocked_domains": clean_domains,
+        "blocked_apps": clean_apps,
         "safesearch_enabled": policy.safesearch_enabled,
         "signature": policy.signature,
     }
 
 
 @app.post("/requests/{request_id}/decision")
-def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Session = Depends(get_db)):
+async def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Session = Depends(get_db)):
     if payload.decision not in ("approved", "rejected"):
         raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
 
@@ -501,6 +950,7 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
     req.decision_note = payload.note
     req.decided_at = now
 
+    policy_changed_version = None
     if payload.decision == "approved":
         policy = db.query(models.Policy).filter(models.Policy.device_id == req.device_id).first()
         if policy:
@@ -509,18 +959,19 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
             changed = False
 
             if req.request_type == "extend_time" and payload.extra_minutes > 0:
-                policy.daily_limit_minutes += payload.extra_minutes
+                policy.daily_limit_minutes = max(0, int(policy.daily_limit_minutes) + int(payload.extra_minutes))
+                device = db.query(models.Device).filter(models.Device.id == req.device_id).first()
+                if device:
+                    device.bonus_until = None
+                    device.force_locked = False
+                _next_bonus_epoch(req.device_id)
                 changed = True
             elif req.request_type == "unblock_target" and req.target:
-                target_clean = req.target.strip().lower()
-                target_no_www = target_clean[4:] if target_clean.startswith("www.") else target_clean
-                new_domains = [
-                    d for d in domains
-                    if d.strip().lower() not in (target_clean, target_no_www, f"www.{target_no_www}")
-                ]
+                target_clean = to_registrable_domain(req.target)
+                new_domains = [d for d in domains if to_registrable_domain(d) != target_clean]
                 new_apps = [
                     a for a in apps
-                    if a.strip().lower() not in (target_clean, f"{target_clean}.exe")
+                    if a.strip().lower() not in (req.target.strip().lower(), f"{req.target.strip().lower()}.exe")
                 ]
                 if len(new_domains) != len(domains) or len(new_apps) != len(apps):
                     domains = new_domains
@@ -534,22 +985,27 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
                 policy.policy_version = next_version
                 policy.signature = sign_policy_payload(req.device_id, next_version, policy.daily_limit_minutes, domains)
                 policy.updated_at = now
+                policy_changed_version = next_version
 
-    audit = models.AuditLog(
-        actor="parent1",
-        action=f"request_{payload.decision}",
-        target=str(request_id),
-        detail_json=json.dumps({
-            "device_id": req.device_id,
-            "request_type": req.request_type,
-            "target": req.target,
-            "extra_minutes": req.extra_minutes,
-            "note": payload.note,
-        }),
+    db.add(
+        models.AuditLog(
+            actor="parent1",
+            action=f"request_{payload.decision}",
+            target=str(request_id),
+            detail_json=json.dumps({
+                "device_id": req.device_id,
+                "request_type": req.request_type,
+                "target": req.target,
+                "extra_minutes": req.extra_minutes,
+                "note": payload.note,
+            }),
+        )
     )
-    db.add(audit)
     db.commit()
     db.refresh(req)
+
+    if policy_changed_version is not None:
+        await ws_manager.push_command(req.device_id, "sync_policy", {"policy_version": policy_changed_version})
 
     return {
         "id": req.id,
@@ -558,10 +1014,6 @@ def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Ses
         "decision_note": req.decision_note,
     }
 
-class RegisterParentRequest(BaseModel):
-    email: str
-    password_hash: str
-    child_name: str
 
 @app.post("/auth/register-parent", status_code=201)
 def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depends(get_db)):
@@ -588,10 +1040,12 @@ def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depe
         db.commit()
         db.refresh(parent)
 
-    child = models.Child(parent_id=parent.id, name=clean_child_name)
-    db.add(child)
-    db.commit()
-    db.refresh(child)
+    child = db.query(models.Child).filter(models.Child.parent_id == parent.id).first()
+    if not child:
+        child = models.Child(parent_id=parent.id, name=clean_child_name)
+        db.add(child)
+        db.commit()
+        db.refresh(child)
 
     return {
         "parent_id": parent.id,
