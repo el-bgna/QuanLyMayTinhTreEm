@@ -196,7 +196,7 @@ def _extract_minutes_from_target(target: str | None) -> int:
     return 15
 
 
-def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
+def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None) -> dict[str, Any]:
     weekday_limit = 120
     weekend_limit = 120
     user_info = USERS.get(user_email) or {}
@@ -214,13 +214,23 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         except httpx.HTTPError:
             devices = []
 
-        selected_id = SELECTED_DEVICE.get(user_email)
-        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
-        active_device_id = (
-            selected_id
-            if selected_id in device_ids
-            else (device_ids[0] if device_ids else None)
+        # Sắp xếp thiết bị: luôn đưa thiết bị có last_seen mới nhất (đang Online) lên đầu tiên
+        devices.sort(
+            key=lambda d: parse_dt(d.get("last_seen")).timestamp() if d.get("last_seen") else 0.0,
+            reverse=True,
         )
+
+        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
+        selected_id = requested_device_id or SELECTED_DEVICE.get(user_email)
+
+        # Nếu URL có truyền ?device_id=... thì ưu tiên; nếu không thì tự chọn thiết bị mới nhất (devices[0])
+        if requested_device_id and requested_device_id in device_ids:
+            active_device_id = requested_device_id
+        elif selected_id and selected_id in device_ids:
+            active_device_id = selected_id
+        else:
+            active_device_id = device_ids[0] if device_ids else None
+
         if active_device_id:
             SELECTED_DEVICE[user_email] = active_device_id
         else:
@@ -253,9 +263,13 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
                 all_logs = r_log.json()
+                allowed_targets = {f"child:{user_info.get('child_id')}"}
+                if active_device_id:
+                    allowed_targets.add(active_device_id)
+                # Chỉ lọc đúng log của tài khoản/thiết bị hiện tại (không lộ log tài khoản khác khi chưa có device)
                 raw_logs = [
                     x for x in all_logs
-                    if not active_device_id or x.get("target") in (active_device_id, f"child:{user_info.get('child_id')}")
+                    if x.get("target") in allowed_targets or x.get("actor") == user_email
                 ]
         except httpx.HTTPError:
             raw_logs = []
@@ -268,7 +282,6 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         if policy_data and policy_data.get("daily_limit_minutes") is not None
         else 120
     )
-    saved_quota = QUOTA_BY_DEVICE.get(active_device_id or "", {})
     is_weekend_now = datetime.now().weekday() >= 5
 
     if policy_data and policy_data.get("daily_limit_minutes") is not None:
@@ -434,32 +447,6 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
                 "ip_address": detail.get("ip") or "-",
                 "field_changed": action_label,
                 "old_value": old_val,
-                "new_value": new_val,
-            }
-        )
-    for item in raw_logs:
-        dt = parse_dt(item.get("created_at"))
-        detail = item.get("detail") or {}
-        action = item.get("action") or "update"
-        if "daily_limit_minutes" in detail:
-            new_val = f"limit={detail.get('daily_limit_minutes')}m (v{detail.get('policy_version')})"
-        elif action == "delete_child_data":
-            new_val = f"xóa {detail.get('deleted_events', 0)} sự kiện"
-        elif action == "ws_cmd_unlock_now":
-            new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
-        elif action == "ws_cmd_add_15m":
-            new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
-        elif action == "ws_cmd_lock_now":
-            new_val = "khóa máy ngay"
-        else:
-            new_val = f"+{detail.get('extra_minutes', 0)}m ({detail.get('note') or ''})"
-        logs_view.append(
-            {
-                "created_at": dt,
-                "actor": item.get("actor") or "parent1",
-                "ip_address": detail.get("ip") or item.get("target") or "-",
-                "field_changed": action,
-                "old_value": "-",
                 "new_value": new_val,
             }
         )
@@ -697,12 +684,12 @@ def live_feeds(request: Request):
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def parent_dashboard(request: Request):
+def parent_dashboard(request: Request, device_id: str | None = None):
     rec = get_session_record(request)
     user = get_current_user(request)
     if not user or not rec:
         return RedirectResponse("/login", status_code=302)
-    data = fetch_dashboard_data(user["email"])
+    data = fetch_dashboard_data(user["email"], requested_device_id=device_id)
     return render_page(
         request,
         "parent_dashboard.html",
