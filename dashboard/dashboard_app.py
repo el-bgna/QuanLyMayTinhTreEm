@@ -1,0 +1,893 @@
+﻿from datetime import datetime, timezone
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from typing import Any
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError, VerifyMismatchError
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+import httpx
+
+BASE_DIR = Path(__file__).resolve().parent
+AUTH_STORE_PATH = BASE_DIR / "auth_store.json"
+SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8000")
+COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "false").lower() == "true"
+
+app = FastAPI(title="Đồng hành cùng con — Dashboard")
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
+
+ph = PasswordHasher()
+
+
+def hash_password(plain: str) -> str:
+    return ph.hash(plain)
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    if not plain or not hashed:
+        return False
+    try:
+        return ph.verify(hashed, plain)
+    except (VerifyMismatchError, VerificationError, Exception):
+        return False
+
+
+def _build_default_users() -> dict[str, dict[str, Any]]:
+    return {
+        "parent@example.com": {
+            "id": 1,
+            "email": "parent@example.com",
+            "password_hash": hash_password("MatKhauAnToan123!"),
+            "role": "parent",
+            "child_name": "Bé Minh",
+            "child_id": 1,
+        }
+    }
+
+
+def save_auth_store(users: dict[str, dict[str, Any]], sessions: dict[str, dict[str, str]]) -> None:
+    payload = {
+        "users": users,
+        "sessions": sessions,
+    }
+    AUTH_STORE_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
+    if AUTH_STORE_PATH.exists():
+        try:
+            raw = json.loads(AUTH_STORE_PATH.read_text(encoding="utf-8"))
+            users_raw = raw.get("users") if isinstance(raw, dict) else None
+            sessions_raw = raw.get("sessions") if isinstance(raw, dict) else None
+            if isinstance(users_raw, dict) and users_raw:
+                sessions: dict[str, dict[str, str]] = {}
+                if isinstance(sessions_raw, dict):
+                    for k, v in sessions_raw.items():
+                        if isinstance(v, dict) and v.get("email"):
+                            sessions[str(k)] = {
+                                "email": str(v["email"]),
+                                "csrf": str(v.get("csrf") or secrets.token_urlsafe(24)),
+                            }
+                        elif isinstance(v, str):
+                            sessions[str(k)] = {
+                                "email": v,
+                                "csrf": secrets.token_urlsafe(24),
+                            }
+                return dict(users_raw), sessions
+        except Exception:
+            pass
+
+    users = _build_default_users()
+    sessions = {}
+    save_auth_store(users, sessions)
+    return users, sessions
+
+
+USERS, SESSIONS = load_auth_store()
+SELECTED_DEVICE: dict[str, str] = {}
+QUOTA_BY_DEVICE: dict[str, dict[str, int]] = {}
+
+
+def render_page(
+    request: Request,
+    template_name: str,
+    context: dict[str, Any],
+    status_code: int = 200,
+) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request,
+        template_name,
+        context=context,
+        status_code=status_code,
+    )
+
+
+def validate_password_strength(password: str) -> str | None:
+    pwd = password or ""
+    if len(pwd) < 10:
+        return "Mật khẩu phải có ít nhất 10 ký tự."
+    if not re.search(r"[A-Z]", pwd):
+        return "Mật khẩu phải có ít nhất 1 chữ cái in hoa (A-Z)."
+    if not re.search(r"[a-z]", pwd):
+        return "Mật khẩu phải có ít nhất 1 chữ cái in thường (a-z)."
+    if not re.search(r"\d", pwd):
+        return "Mật khẩu phải có ít nhất 1 chữ số (0-9)."
+    if not re.search(r"[^A-Za-z0-9]", pwd):
+        return "Mật khẩu phải có ít nhất 1 ký tự đặc biệt (ví dụ: !@#$%^&*)."
+    return None
+
+
+def get_session_record(request: Request) -> dict[str, str] | None:
+    token = request.cookies.get("ogk_dash_session")
+    if not token or token not in SESSIONS:
+        return None
+    return SESSIONS[token]
+
+
+def get_current_user(request: Request) -> dict[str, Any] | None:
+    rec = get_session_record(request)
+    if not rec:
+        return None
+    return USERS.get(rec["email"])
+
+
+def verify_form_csrf(request: Request, csrf_token: str) -> None:
+    rec = get_session_record(request)
+    expected = (rec or {}).get("csrf", "")
+    if not expected or not csrf_token or not hmac.compare_digest(expected, csrf_token):
+        raise HTTPException(status_code=403, detail="CSRF token không hợp lệ.")
+
+
+def parse_csv_list(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def parse_dt(val: str | None) -> datetime:
+    if not val:
+        return datetime.now(timezone.utc)
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def get_active_quota(child_data: dict[str, Any]) -> int:
+    is_weekend = datetime.now().weekday() >= 5
+    return (
+        int(child_data["daily_quota_weekend_min"])
+        if is_weekend
+        else int(child_data["daily_quota_weekday_min"])
+    )
+
+
+def _format_minutes_label(minutes: int) -> str:
+    m = max(0, int(minutes))
+    if m == 60:
+        return "1 tiếng"
+    if m == 120:
+        return "2 tiếng"
+    if m > 60 and m % 60 == 0:
+        return f"{m // 60} tiếng"
+    return f"{m} phút"
+
+
+def _extract_minutes_from_target(target: str | None) -> int:
+    if not target:
+        return 15
+    cleaned = target.strip().lower().lstrip("+")
+    if cleaned.endswith("m") and cleaned[:-1].isdigit():
+        return max(1, int(cleaned[:-1]))
+    if cleaned.endswith("h") and cleaned[:-1].isdigit():
+        return max(1, int(cleaned[:-1]) * 60)
+    return 15
+
+
+def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
+    user_info = USERS.get(user_email) or {}
+    devices: list[dict[str, Any]] = []
+    raw_events: list[dict[str, Any]] = []
+    raw_requests: list[dict[str, Any]] = []
+    raw_logs: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_dev = client.get("/devices", params={"parent_email": user_email})
+            payload = r_dev.json() if r_dev.status_code == 200 else []
+            if isinstance(payload, dict):
+                devices = payload.get("value") or payload.get("devices") or []
+            elif isinstance(payload, list):
+                devices = payload
+            else:
+                devices = []
+            if not devices:
+                r_all = client.get("/devices")
+                if r_all.status_code == 200:
+                    all_payload = r_all.json()
+                    all_devs = (
+                        all_payload.get("value") or all_payload.get("devices") or []
+                        if isinstance(all_payload, dict)
+                        else (all_payload if isinstance(all_payload, list) else [])
+                    )
+                    child_id = user_info.get("child_id")
+                    devices = (
+                        [d for d in all_devs if d.get("child_id") == child_id]
+                        if child_id is not None
+                        else all_devs
+                    )
+        except httpx.HTTPError:
+            devices = []
+
+        selected_id = SELECTED_DEVICE.get(user_email)
+        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
+        active_device_id = (
+            selected_id
+            if selected_id in device_ids
+            else (device_ids[0] if device_ids else None)
+        )
+        if active_device_id:
+            SELECTED_DEVICE[user_email] = active_device_id
+        else:
+            SELECTED_DEVICE.pop(user_email, None)
+
+        if active_device_id:
+            try:
+                r_ev = client.get("/events", params={"device_id": active_device_id, "limit": 200})
+                if r_ev.status_code == 200:
+                    raw_events = r_ev.json()
+            except httpx.HTTPError:
+                raw_events = []
+
+            try:
+                r_req = client.get("/requests")
+                if r_req.status_code == 200:
+                    all_req = r_req.json()
+                    raw_requests = [x for x in all_req if x.get("device_id") == active_device_id]
+            except httpx.HTTPError:
+                raw_requests = []
+
+            try:
+                r_pol = client.get(f"/policy/{active_device_id}")
+                if r_pol.status_code == 200:
+                    policy_data = r_pol.json()
+            except httpx.HTTPError:
+                policy_data = None
+
+            try:
+                r_st = client.get(f"/stats/{active_device_id}", params={"days": 7})
+                if r_st.status_code == 200:
+                    stats_data = r_st.json()
+            except httpx.HTTPError:
+                stats_data = None
+
+        try:
+            r_log = client.get("/audit-logs", params={"limit": 50})
+            if r_log.status_code == 200:
+                all_logs = r_log.json()
+                raw_logs = [
+                    x for x in all_logs
+                    if not active_device_id or x.get("target") in (active_device_id, f"child:{user_info.get('child_id')}")
+                ]
+        except httpx.HTTPError:
+            raw_logs = []
+
+    active_device = next(
+        (d for d in devices if d.get("device_id") == active_device_id), None
+    )
+    server_daily_limit = (
+        int(policy_data["daily_limit_minutes"])
+        if policy_data and policy_data.get("daily_limit_minutes") is not None
+        else 120
+    )
+    saved_quota = QUOTA_BY_DEVICE.get(active_device_id or "", {})
+    is_weekend_now = datetime.now().weekday() >= 5
+
+    weekday_limit = int(saved_quota.get("weekday", server_daily_limit))
+    weekend_limit = int(saved_quota.get("weekend", server_daily_limit))
+
+    if policy_data and policy_data.get("daily_limit_minutes") is not None:
+        if active_device_id:
+            cur_q = dict(QUOTA_BY_DEVICE.get(active_device_id, {}))
+            if is_weekend_now:
+                cur_q["weekend"] = server_daily_limit
+                cur_q.setdefault("weekday", server_daily_limit)
+            else:
+                cur_q["weekday"] = server_daily_limit
+                cur_q.setdefault("weekend", server_daily_limit)
+            QUOTA_BY_DEVICE[active_device_id] = cur_q
+            weekday_limit = int(cur_q["weekday"])
+            weekend_limit = int(cur_q["weekend"])
+        else:
+            weekday_limit = server_daily_limit
+            weekend_limit = server_daily_limit
+
+    effective_daily_limit = weekend_limit if is_weekend_now else weekday_limit
+
+    blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
+    blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
+
+    important_types = {
+        "blocked_app",
+        "blocked_domain",
+        "app_blocked",
+        "domain_blocked",
+        "locked",
+        "override_granted",
+        "daily_limit_reached",
+        "clock_tamper_detected",
+        "policy_tamper_rejected",
+        "policy_rollback_rejected",
+    }
+
+    events = []
+    blocked_count = 0
+    for e in raw_events:
+        detail = e.get("detail") or {}
+        dur = int(detail.get("duration_sec") or 0)
+        ev_type = (e.get("event_type") or e.get("type") or "event").strip()
+        if "block" in ev_type:
+            blocked_count += 1
+        if ev_type not in {"app_start", "active_session"} or ev_type in important_types:
+            events.append(
+                {
+                    "ts": parse_dt(e.get("occurred_at") or e.get("ts")),
+                    "type": ev_type,
+                    "subject": e.get("target") or e.get("subject") or detail.get("subject") or "-",
+                    "duration_sec": dur,
+                }
+            )
+
+    total_sec = max(0, int(active_device.get("uptime_sec") or 0)) if active_device else 0
+    limit_seconds = effective_daily_limit * 60
+    remaining_seconds = max(0, limit_seconds - total_sec)
+
+    now_utc = datetime.now(timezone.utc)
+    bonus_until_dt = (
+        parse_dt(active_device.get("bonus_until"))
+        if active_device and active_device.get("bonus_until")
+        else None
+    )
+    if bonus_until_dt is not None and bonus_until_dt.tzinfo is None:
+        bonus_until_dt = bonus_until_dt.replace(tzinfo=timezone.utc)
+    bonus_active = bool(
+        bonus_until_dt and bonus_until_dt > now_utc and not (active_device and active_device.get("force_locked"))
+    )
+    bonus_remaining_seconds = (
+        max(0, int((bonus_until_dt - now_utc).total_seconds()))
+        if (bonus_active and bonus_until_dt)
+        else 0
+    )
+
+    last_seen_dt = (
+        parse_dt(active_device.get("last_seen"))
+        if active_device and active_device.get("last_seen")
+        else None
+    )
+    if last_seen_dt is not None and last_seen_dt.tzinfo is None:
+        last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 20)
+    agent_status = active_device.get("agent_status") if active_device else ""
+    is_paused = bool(active_device and is_fresh and agent_status == "paused")
+    is_online = bool(
+        active_device and is_fresh and agent_status in ("online", "running", "paused")
+    )
+
+    requests_view = []
+    for r in raw_requests:
+        raw_type = (r.get("request_type") or "").strip()
+        target_str = (r.get("target") or "").strip()
+        reason_str = (r.get("reason") or "").strip()
+
+        if raw_type == "extend_time" or target_str.startswith("+"):
+            mins_req = _extract_minutes_from_target(target_str)
+            label_type = "Xin thêm giờ"
+            time_text = _format_minutes_label(mins_req)
+            detail_text = (
+                f"Xin thêm {time_text} — Lý do: {reason_str}"
+                if reason_str
+                else f"Xin thêm {time_text}"
+            )
+        elif raw_type == "unblock_target":
+            label_type = "Báo chặn nhầm"
+            subj = target_str or "trang web/ứng dụng"
+            detail_text = (
+                f"Báo chặn nhầm '{subj}' — Lý do: {reason_str}"
+                if reason_str
+                else f"Báo chặn nhầm '{subj}'"
+            )
+        else:
+            label_type = "Yêu cầu từ bé"
+            detail_text = reason_str or target_str or "Không có nội dung"
+
+        requests_view.append(
+            {
+                "id": r.get("id"),
+                "req_type": label_type,
+                "detail": detail_text,
+                "status": r.get("status") or "pending",
+            }
+        )
+
+    logs_view = []
+    for item in raw_logs:
+        dt = parse_dt(item.get("created_at"))
+        detail = item.get("detail") or {}
+        action = item.get("action") or "update"
+        if "daily_limit_minutes" in detail:
+            new_val = f"limit={detail.get('daily_limit_minutes')}m (v{detail.get('policy_version')})"
+        elif action == "delete_child_data":
+            new_val = f"xóa {detail.get('deleted_events', 0)} sự kiện"
+        elif action == "ws_cmd_unlock_now":
+            new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
+        elif action == "ws_cmd_add_15m":
+            new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
+        elif action == "ws_cmd_lock_now":
+            new_val = "khóa máy ngay"
+        else:
+            new_val = f"+{detail.get('extra_minutes', 0)}m ({detail.get('note') or ''})"
+        logs_view.append(
+            {
+                "created_at": dt,
+                "actor": item.get("actor") or "parent1",
+                "ip_address": detail.get("ip") or item.get("target") or "-",
+                "field_changed": action,
+                "old_value": "-",
+                "new_value": new_val,
+            }
+        )
+
+    child_label = user_info.get("child_name") or "Hồ sơ của bé"
+    default_child_id = int(user_info.get("child_id") or 1)
+    child = {
+        "id": active_device.get("child_id", default_child_id) if active_device else default_child_id,
+        "device_id": active_device_id,
+        "name": (
+            f"{child_label} — {active_device['hostname']}"
+            if active_device
+            else f"{child_label} (Chưa ghép đôi thiết bị)"
+        ),
+        "policy_version": policy_data.get("policy_version", 1) if policy_data else 1,
+        "daily_quota_weekday_min": weekday_limit,
+        "daily_quota_weekend_min": weekend_limit,
+        "blocked_domains": ", ".join(blocked_domains_list),
+        "blocked_apps": ", ".join(blocked_apps_list),
+        "schedule_7x48": policy_data.get("schedule_7x48", {}) if policy_data else {},
+    }
+
+    return {
+        "child": child,
+        "devices": devices,
+        "total_minutes": total_sec // 60,
+        "used_seconds": total_sec,
+        "remaining_seconds": remaining_seconds,
+        "bonus_remaining_seconds": bonus_remaining_seconds,
+        "is_online": is_online,
+        "is_paused": is_paused,
+        "blocked_count": blocked_count,
+        "events": events,
+        "requests": requests_view,
+        "logs": logs_view,
+        "stats": stats_data or {
+            "daily_series": [],
+            "weekly_series": [],
+            "top_apps": [],
+            "top_domains": [],
+            "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+        },
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request):
+    if not get_current_user(request):
+        return RedirectResponse("/login", status_code=302)
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.get("/signup", response_class=HTMLResponse)
+def signup_page(request: Request):
+    return render_page(request, "signup.html", {"user": None, "error": None})
+
+
+@app.post("/signup")
+def signup(
+    request: Request,
+    email: str = Form(...),
+    password: str = Form(...),
+    confirm_password: str = Form(...),
+    child_name: str = Form(...),
+):
+    clean_email = email.strip().lower()
+    if clean_email in USERS:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": "Email này đã được đăng ký."},
+            status_code=400,
+        )
+
+    pwd_err = validate_password_strength(password)
+    if pwd_err:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": pwd_err},
+            status_code=400,
+        )
+
+    if password != confirm_password:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": "Mật khẩu nhập lại không khớp."},
+            status_code=400,
+        )
+
+    clean_child_name = child_name.strip()
+    if not clean_child_name:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": "Vui lòng nhập tên của bé."},
+            status_code=400,
+        )
+
+    next_id = max((int(u.get("id", 0)) for u in USERS.values()), default=0) + 1
+    password_hash = hash_password(password)
+
+    created_child_id: int | None = None
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r_reg = client.post(
+                "/auth/register-parent",
+                json={
+                    "email": clean_email,
+                    "password_hash": password_hash,
+                    "child_name": clean_child_name,
+                },
+            )
+            if r_reg.status_code in (200, 201):
+                created_child_id = r_reg.json().get("child_id")
+    except httpx.HTTPError:
+        created_child_id = None
+
+    USERS[clean_email] = {
+        "id": next_id,
+        "email": clean_email,
+        "password_hash": password_hash,
+        "role": "parent",
+        "child_name": clean_child_name,
+        "child_id": created_child_id,
+    }
+    token = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(24)
+    SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
+    save_auth_store(USERS, SESSIONS)
+
+    resp = RedirectResponse("/dashboard", status_code=302)
+    resp.set_cookie(
+        "ogk_dash_session",
+        token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=12 * 3600,
+    )
+    return resp
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return render_page(request, "login.html", {"user": None, "error": None})
+
+
+@app.post("/login")
+def login(request: Request, email: str = Form(...), password: str = Form(...)):
+    clean_email = email.strip().lower()
+    user = USERS.get(clean_email)
+    if not user or not verify_password(password, user.get("password_hash", "")):
+        return render_page(
+            request,
+            "login.html",
+            {"user": None, "error": "Email hoặc mật khẩu không đúng."},
+            status_code=401,
+        )
+    token = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(24)
+    SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
+    save_auth_store(USERS, SESSIONS)
+
+    resp = RedirectResponse("/dashboard", status_code=302)
+    resp.set_cookie(
+        "ogk_dash_session",
+        token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=12 * 3600,
+    )
+    return resp
+
+
+@app.post("/logout")
+def logout(request: Request):
+    token = request.cookies.get("ogk_dash_session")
+    if token:
+        SESSIONS.pop(token, None)
+        save_auth_store(USERS, SESSIONS)
+    resp = RedirectResponse("/login", status_code=302)
+    resp.delete_cookie("ogk_dash_session")
+    return resp
+
+
+@app.get("/api/usage-status")
+def usage_status(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return {"error": "unauthorized"}
+    data = fetch_dashboard_data(user["email"])
+    return {
+        "used_seconds": data["used_seconds"],
+        "remaining_seconds": data["remaining_seconds"],
+        "bonus_remaining_seconds": data["bonus_remaining_seconds"],
+        "daily_limit_minutes": get_active_quota(data["child"]),
+        "is_online": data["is_online"],
+        "is_paused": data["is_paused"],
+    }
+
+
+@app.get("/api/live-feeds")
+def live_feeds(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return {"error": "unauthorized"}
+    data = fetch_dashboard_data(user["email"])
+    return {
+        "blocked_count": data["blocked_count"],
+        "daily_limit_minutes": get_active_quota(data["child"]),
+        "policy_version": data["child"]["policy_version"],
+        "is_online": data["is_online"],
+        "is_paused": data["is_paused"],
+        "used_seconds": data["used_seconds"],
+        "remaining_seconds": data["remaining_seconds"],
+        "bonus_remaining_seconds": data["bonus_remaining_seconds"],
+        "stats": data["stats"],
+        "requests": data["requests"],
+        "events": [
+            {
+                "ts": ev["ts"].strftime("%d/%m %H:%M"),
+                "type": ev["type"],
+                "subject": ev["subject"],
+                "duration_sec": ev["duration_sec"],
+            }
+            for ev in data["events"]
+        ],
+        "logs": [
+            {
+                "created_at": log["created_at"].strftime("%d/%m %H:%M"),
+                "actor": log["actor"],
+                "ip_address": log["ip_address"],
+                "field_changed": log["field_changed"],
+                "old_value": log["old_value"],
+                "new_value": log["new_value"],
+            }
+            for log in data["logs"]
+        ],
+    }
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def parent_dashboard(request: Request):
+    rec = get_session_record(request)
+    user = get_current_user(request)
+    if not user or not rec:
+        return RedirectResponse("/login", status_code=302)
+    data = fetch_dashboard_data(user["email"])
+    return render_page(
+        request,
+        "parent_dashboard.html",
+        {"user": user, "csrf_token": rec["csrf"], **data},
+    )
+
+
+@app.post("/children/{child_id}/policy")
+def update_policy(
+    child_id: int,
+    request: Request,
+    csrf_token: str = Form(""),
+    quota_weekday: int = Form(...),
+    quota_weekend: int = Form(...),
+    blocked_domains: str = Form(""),
+    blocked_apps: str = Form(""),
+    schedule_7x48_json: str = Form("{}"),
+):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id:
+        wd = max(0, int(quota_weekday))
+        we = max(0, int(quota_weekend))
+        QUOTA_BY_DEVICE[device_id] = {"weekday": wd, "weekend": we}
+        effective_limit = we if datetime.now().weekday() >= 5 else wd
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            client.put(
+                f"/policy/{device_id}",
+                json={
+                    "daily_limit_minutes": effective_limit,
+                    "schedule_7x48": json.loads(schedule_7x48_json or "{}") if schedule_7x48_json else {},
+                    "blocked_domains": parse_csv_list(blocked_domains),
+                    "blocked_apps": parse_csv_list(blocked_apps),
+                    "safesearch_enabled": True,
+                },
+            )
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/devices/{device_id}/command")
+def send_device_command(
+    device_id: str,
+    request: Request,
+    csrf_token: str = Form(""),
+    action: str = Form(...),
+    minutes: int = Form(15),
+):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
+        payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
+        try:
+            with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                r = client.post(f"/commands/{device_id}", json={"action": action, "payload": payload})
+                if r.status_code >= 400:
+                    print(f"[dash][CMD] Loi {r.status_code} cho {device_id} ({action}): {r.text}")
+        except httpx.HTTPError as exc:
+            print(f"[dash][CMD] Khong goi duoc server cho {device_id} ({action}): {exc}")
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/requests/{req_id}/decide")
+def decide_request(
+    req_id: int,
+    request: Request,
+    csrf_token: str = Form(""),
+    decision: str = Form(...),
+):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    if decision in {"approved", "rejected"}:
+        extra_min = 15
+        if decision == "approved":
+            try:
+                with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                    r_list = client.get("/requests")
+                    if r_list.status_code == 200:
+                        matched = next(
+                            (x for x in r_list.json() if int(x.get("id", -1)) == int(req_id)),
+                            None,
+                        )
+                        if matched and (
+                            matched.get("request_type") == "extend_time"
+                            or str(matched.get("target") or "").startswith("+")
+                        ):
+                            extra_min = _extract_minutes_from_target(matched.get("target"))
+                    client.post(
+                        f"/requests/{req_id}/decision",
+                        json={
+                            "decision": decision,
+                            "extra_minutes": extra_min,
+                            "note": f"Duyệt thêm {_format_minutes_label(extra_min)} từ Dashboard",
+                        },
+                    )
+            except httpx.HTTPError:
+                pass
+        else:
+            try:
+                with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                    client.post(
+                        f"/requests/{req_id}/decision",
+                        json={
+                            "decision": decision,
+                            "extra_minutes": 0,
+                            "note": "Từ chối yêu cầu từ Dashboard",
+                        },
+                    )
+            except httpx.HTTPError:
+                pass
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/children/{child_id}/delete-data")
+def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r_dev = client.get("/devices", params={"parent_email": user["email"]})
+            if r_dev.status_code == 200:
+                for d in r_dev.json():
+                    if int(d.get("child_id", -1)) == int(child_id):
+                        QUOTA_BY_DEVICE.pop(d.get("device_id", ""), None)
+            client.delete(f"/children/{child_id}/data", params={"parent_email": user["email"]})
+    except httpx.HTTPError:
+        pass
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/api/enroll-code")
+def create_enroll_code_for_user(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+
+    user_email = user["email"]
+    child_id: int | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_children = client.get("/children", params={"parent_email": user_email})
+            if r_children.status_code == 200:
+                children = r_children.json()
+                if children:
+                    preferred_id = USERS.get(user_email, {}).get("child_id")
+                    matched = next(
+                        (c for c in children if preferred_id and int(c.get("child_id", -1)) == int(preferred_id)),
+                        children[0],
+                    )
+                    child_id = int(matched["child_id"])
+        except httpx.HTTPError:
+            child_id = None
+
+        if child_id is None and USERS.get(user_email, {}).get("child_id"):
+            child_id = int(USERS[user_email]["child_id"])
+
+        if child_id is None:
+            return {"error": "Không tìm thấy hồ sơ trẻ thuộc tài khoản này trên Server."}
+
+        r_code = client.post("/enroll-codes", json={"child_id": child_id})
+        if r_code.status_code in (200, 201):
+            return r_code.json()
+
+    return {"error": "Không thể tạo mã ghép đôi lúc này."}
+
+
+@app.get("/child-view", response_class=HTMLResponse)
+def child_view(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    data = fetch_dashboard_data(user["email"])
+    return render_page(
+        request,
+        "child_view.html",
+        {
+            "user": user,
+            "child": data["child"],
+            "total_minutes": data["total_minutes"],
+            "used_seconds": data["used_seconds"],
+            "remaining_seconds": data["remaining_seconds"],
+            "bonus_remaining_seconds": data["bonus_remaining_seconds"],
+            "is_online": data["is_online"],
+            "is_paused": data["is_paused"],
+            "events": data["events"],
+            "stats": data["stats"],
+            "logs": data["logs"],
+        },
+    )

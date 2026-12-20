@@ -1,0 +1,36 @@
+# Python & virtual environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# SQLite database & WAL files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment & secrets
+.env
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+dashboard/auth_store.json
+agent/config.json
+agent/*.bak
+server/ogk_server.db-shm
+server/ogk_server.db-wal
+
+agent/config.json
+agent/*.bak
+dashboard/auth_store.json
+server/ogk_server.db*

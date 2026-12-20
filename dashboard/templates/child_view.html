@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Hom nay em da dung gi{% endblock %}
+{% block content %}
+{% set quota = (child.daily_quota_weekday_min if child.daily_quota_weekday_min > 0 else 120) %}
+{% set raw_pct = (total_minutes * 100 // quota) %}
+{% set pct = (100 if raw_pct > 100 else raw_pct) %}
+<div class="card">
+  <h2>Hom nay em da dung gi?</h2>
+  <p>Goc minh bach giup ba me va <strong>{{ child.name }}</strong> cung nhin lai thoi gian hoc va choi hom nay.</p>
+  <div style="display:flex;gap:12px;flex-wrap:wrap;margin:12px 0;">
+    <div class="card" style="flex:1 1 180px;margin:0;padding:14px;">
+      <div class="stat-label">Da dung</div>
+      <div class="stat-num">{{ total_minutes }} phút</div>
+    </div>
+    <div class="card" style="flex:1 1 180px;margin:0;padding:14px;">
+      <div class="stat-label">Han muc hom nay</div>
+      <div class="stat-num">{{ child.daily_quota_weekday_min }} phút</div>
+    </div>
+    <div class="card" style="flex:1 1 180px;margin:0;padding:14px;">
+      <div class="stat-label">Da chan an toan</div>
+      <div class="stat-num">{{ stats.blocked_summary.total if stats and stats.blocked_summary else 0 }} lan</div>
+    </div>
+  </div>
+  <div style="background:#e2e8f0;border-radius:999px;height:14px;overflow:hidden;">
+    <div style="width:{{ pct }}%;height:100%;background:#0284c7;"></div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Cac muc em da ghe hom nay</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Hinh anh</th>
+          <th>Ten ung dung / trang</th>
+          <th>Thoi gian (phút)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in events %}
+        <tr>
+          <td>
+            {% if "block" in ev.type %}[Chan] Tam chan
+            {% elif "domain" in ev.type %}[Web] Trang web
+            {% else %}[App] Ứng dụng{% endif %}
+          </td>
+          <td>{{ ev.subject }}</td>
+          <td>{{ ev.duration_sec // 60 }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="hint-text">Hom nay chua co muc nao duoc ghi nhan.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Dieu chinh tu ba me</h3>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Khi nao</th>
+          <th>Thay doi</th>
+          <th>Gia tri moi</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for log in logs %}
+        <tr>
+          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ log.field_changed }}</td>
+          <td>{{ log.new_value }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="hint-text">Chua co thay doi nao.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
