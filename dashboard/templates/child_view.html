@@ -34,25 +34,32 @@
 </div>
 
 <div class="card">
-  <h3>Nhật ký thay đổi luật của ba mẹ</h3>
+  <h3>Nhật ký kiểm toán minh bạch (Nguyên tắc NT5)</h3>
+  <p class="hint-text">Mọi thay đổi của ba mẹ về thời gian, quy tắc hoặc dữ liệu đều được ghi lại công khai (ai thực hiện, lúc nào, từ địa chỉ IP nào, giá trị cũ và mới) để em cùng theo dõi.</p>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          <th>Khi nào</th>
-          <th>Thay đổi</th>
+          <th>Lúc nào</th>
+          <th>Ai thực hiện</th>
+          <th>Địa chỉ IP</th>
+          <th>Nội dung thay đổi</th>
+          <th>Giá trị cũ</th>
           <th>Giá trị mới</th>
         </tr>
       </thead>
       <tbody>
         {% for log in logs %}
         <tr>
-          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+          <td>{{ log.created_at.strftime("%d/%m/%Y %H:%M:%S") }}</td>
+          <td><strong>{{ log.actor }}</strong></td>
+          <td><code>{{ log.ip_address }}</code></td>
           <td>{{ log.field_changed }}</td>
-          <td>{{ log.new_value }}</td>
+          <td>{{ log.old_value }}</td>
+          <td><strong>{{ log.new_value }}</strong></td>
         </tr>
         {% else %}
-        <tr><td colspan="3" class="hint-text">Chưa có thay đổi luật nào.</td></tr>
+        <tr><td colspan="6" class="hint-text">Chưa có thay đổi nào được ghi nhận.</td></tr>
         {% endfor %}
       </tbody>
     </table>

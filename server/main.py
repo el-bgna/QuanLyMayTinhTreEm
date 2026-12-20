@@ -22,6 +22,24 @@ from server.database import Base, SessionLocal, engine
 
 Base.metadata.create_all(bind=engine)
 
+from sqlalchemy import inspect, text
+
+def _ensure_sqlite_columns() -> None:
+    inspector = inspect(engine)
+    if "devices" in inspector.get_table_names():
+        existing = {col["name"] for col in inspector.get_columns("devices")}
+        migrations = {
+            "wipe_pending_nonce": "ALTER TABLE devices ADD COLUMN wipe_pending_nonce VARCHAR(64)",
+            "force_locked": "ALTER TABLE devices ADD COLUMN force_locked BOOLEAN DEFAULT 0 NOT NULL",
+            "bonus_until": "ALTER TABLE devices ADD COLUMN bonus_until DATETIME",
+        }
+        with engine.begin() as conn:
+            for col_name, ddl in migrations.items():
+                if col_name not in existing:
+                    conn.execute(text(ddl))
+
+_ensure_sqlite_columns()
+
 app = FastAPI(
     title="OGK-Server API",
     description="Hệ thống hỗ trợ quản lý sử dụng máy tính của trẻ em - Minh bạch & Đồng hành",
@@ -81,6 +99,14 @@ def _current_bonus_epoch(device_id: str) -> int:
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+def _extract_client_ip(request: Request, forwarded_ip: str | None = None) -> str:
+    if forwarded_ip and forwarded_ip.strip() and forwarded_ip.strip() != "unknown":
+        return forwarded_ip.strip()
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def get_db():
@@ -326,12 +352,16 @@ class PolicyUpdateRequest(BaseModel):
     blocked_domains: list[str] = []
     blocked_apps: list[str] = []
     safesearch_enabled: bool = True
+    actor: str | None = None         
+    client_ip: str | None = None
 
 
 class RequestDecisionBody(BaseModel):
     decision: str
     extra_minutes: int = 0
     note: str | None = None
+    actor: str | None = None         
+    client_ip: str | None = None
 
 
 class RegisterParentRequest(BaseModel):
@@ -343,6 +373,8 @@ class RegisterParentRequest(BaseModel):
 class CommandDispatchRequest(BaseModel):
     action: str
     payload: dict = {}
+    actor: str | None = None
+    client_ip: str | None = None
 
 
 @app.websocket("/ws/agent/{device_id}")
@@ -386,7 +418,12 @@ async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
 
 
 @app.post("/commands/{device_id}")
-async def dispatch_command(device_id: str, payload: CommandDispatchRequest, db: Session = Depends(get_db)):
+async def dispatch_command(
+    device_id: str,
+    payload: CommandDispatchRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     device = db.query(models.Device).filter(models.Device.id == device_id).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -395,29 +432,39 @@ async def dispatch_command(device_id: str, payload: CommandDispatchRequest, db: 
 
     now = utcnow()
     extra = dict(payload.payload or {})
-    audit_detail: dict = {"action": payload.action}
+    client_ip = _extract_client_ip(request, payload.client_ip)
+    actor_name = (payload.actor or "parent_dashboard").strip()
+    extra = dict(payload.payload or {})
+    audit_detail: dict = {"action": payload.action, "ip": client_ip}
     policy_changed_version: int | None = None
 
     if payload.action == "wipe":
         nonce = device.wipe_pending_nonce or f"wipe_{uuid.uuid4().hex[:16]}"
         device.wipe_pending_nonce = nonce
         extra["wipe_nonce"] = nonce
+        audit_detail["old_value"] = "Dữ liệu thiết bị đang lưu"
+        audit_detail["new_value"] = "Yêu cầu xóa dữ liệu từ xa (Wipe)"
     elif payload.action == "lock_now":
+        old_lock = "Đang khóa" if device.force_locked else "Đang mở"
         device.force_locked = True
         device.bonus_until = None
         _next_bonus_epoch(device_id)
         extra["force_locked"] = True
         audit_detail["force_locked"] = True
+        audit_detail["old_value"] = f"Trạng thái: {old_lock}"
+        audit_detail["new_value"] = "Trạng thái: Khóa khẩn cấp ngay"
     elif payload.action in {"unlock_now", "add_15m"}:
         unlock_mins = max(1, min(int(extra.get("minutes", 15) or 15), 120))
         epoch = _next_bonus_epoch(device_id)
+        old_lock = "Đang khóa" if device.force_locked else "Đang mở"
         device.force_locked = False
         device.bonus_until = None
 
         policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
         if policy:
+            old_limit = int(policy.daily_limit_minutes)
             domains = json.loads(policy.blocked_domains_json or "[]")
-            policy.daily_limit_minutes = max(0, int(policy.daily_limit_minutes) + unlock_mins)
+            policy.daily_limit_minutes = max(0, old_limit + unlock_mins)
             policy.policy_version = int(policy.policy_version) + 1
             policy.signature = sign_policy_payload(
                 device_id,
@@ -431,6 +478,8 @@ async def dispatch_command(device_id: str, payload: CommandDispatchRequest, db: 
             extra["policy_version"] = policy.policy_version
             audit_detail["daily_limit_minutes"] = policy.daily_limit_minutes
             audit_detail["policy_version"] = policy.policy_version
+            audit_detail["old_value"] = f"Hạn mức {old_limit} phút ({old_lock})"
+            audit_detail["new_value"] = f"Hạn mức {policy.daily_limit_minutes} phút (+{unlock_mins} phút, Mở khóa)"
 
         extra["minutes"] = unlock_mins
         extra["bonus_epoch"] = epoch
@@ -440,15 +489,17 @@ async def dispatch_command(device_id: str, payload: CommandDispatchRequest, db: 
         device.bonus_until = None
         device.force_locked = False
         _next_bonus_epoch(device_id)
+        audit_detail["old_value"] = f"Policy v{device.current_policy_version}"
+        audit_detail["new_value"] = "Đồng bộ lại quy tắc mới nhất"
 
     res = await ws_manager.push_command(device_id, payload.action, extra)
     print(f"[server][CMD] device={device_id} action={payload.action} -> {res}")
     db.add(
         models.AuditLog(
-            actor="parent_dashboard",
+            actor=actor_name,
             action=f"ws_cmd_{payload.action}",
             target=device_id,
-            detail_json=json.dumps({**res, **audit_detail}),
+            detail_json=json.dumps({**res, **audit_detail}, ensure_ascii=False),
         )
     )
     db.commit()
@@ -624,6 +675,7 @@ def delete_child_data(
     child_id: int,
     request: Request,
     parent_email: str | None = None,
+    client_ip: str | None = None,
     db: Session = Depends(get_db),
 ):
     child = db.query(models.Child).filter(models.Child.id == child_id).first()
@@ -664,11 +716,13 @@ def delete_child_data(
             action="delete_child_data",
             target=f"child:{child.id}",
             detail_json=json.dumps({
-                "ip": request.client.host if request.client else "unknown",
+                "ip": _extract_client_ip(request, client_ip),
                 "deleted_events": deleted_events,
                 "deleted_requests": deleted_requests,
                 "wipe_nonce": nonce,
-            }),
+                "old_value": f"{deleted_events} sự kiện, {deleted_requests} yêu cầu",
+                "new_value": "Đã xóa sạch lịch sử hoạt động (0 bản ghi)",
+            }, ensure_ascii=False),
         )
     )
     db.commit()
@@ -884,16 +938,43 @@ def list_children(parent_email: str | None = None, db: Session = Depends(get_db)
 
 
 @app.put("/policy/{device_id}")
-async def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Session = Depends(get_db)):
+async def update_policy(
+    device_id: str,
+    payload: PolicyUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
+    old_limit = int(policy.daily_limit_minutes)
+    old_domains = json.loads(policy.blocked_domains_json or "[]")
+    old_apps = json.loads(policy.blocked_apps_json or "[]")
+    old_schedule = json.loads(policy.schedule_7x48_json or "{}")
 
     next_version = policy.policy_version + 1
     clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d.strip()]
     clean_apps = [a.strip().lower() for a in payload.blocked_apps if a.strip()]
     new_limit = max(0, int(payload.daily_limit_minutes))
     sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
+
+    old_parts: list[str] = []
+    new_parts: list[str] = []
+    if old_limit != new_limit:
+        old_parts.append(f"Hạn mức: {old_limit} phút")
+        new_parts.append(f"Hạn mức: {new_limit} phút")
+    if sorted(old_domains) != sorted(clean_domains):
+        old_parts.append(f"Web chặn: {', '.join(old_domains) or 'Trống'}")
+        new_parts.append(f"Web chặn: {', '.join(clean_domains) or 'Trống'}")
+    if sorted(old_apps) != sorted(clean_apps):
+        old_parts.append(f"App chặn: {', '.join(old_apps) or 'Trống'}")
+        new_parts.append(f"App chặn: {', '.join(clean_apps) or 'Trống'}")
+    if old_schedule != (payload.schedule_7x48 or {}):
+        old_parts.append("Lịch giờ học/chơi cũ")
+        new_parts.append("Lịch giờ học/chơi cập nhật")
+    if not old_parts:
+        old_parts.append(f"Hạn mức: {old_limit} phút (v{policy.policy_version})")
+        new_parts.append(f"Hạn mức: {new_limit} phút (v{next_version})")
 
     policy.policy_version = next_version
     policy.daily_limit_minutes = new_limit
@@ -912,10 +993,16 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Sessio
 
     db.add(
         models.AuditLog(
-            actor="parent1",
+            actor=(payload.actor or "parent1").strip(),
             action="update_policy",
             target=device_id,
-            detail_json=json.dumps({"policy_version": next_version, "daily_limit_minutes": new_limit}),
+            detail_json=json.dumps({
+                "ip": _extract_client_ip(request, payload.client_ip),
+                "policy_version": next_version,
+                "daily_limit_minutes": new_limit,
+                "old_value": " | ".join(old_parts),
+                "new_value": " | ".join(new_parts),
+            }, ensure_ascii=False),
         )
     )
     db.commit()
@@ -936,7 +1023,12 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, db: Sessio
 
 
 @app.post("/requests/{request_id}/decision")
-async def decide_access_request(request_id: int, payload: RequestDecisionBody, db: Session = Depends(get_db)):
+async def decide_access_request(
+    request_id: int,
+    payload: RequestDecisionBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     if payload.decision not in ("approved", "rejected"):
         raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
 
@@ -945,6 +1037,9 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, d
         raise HTTPException(status_code=404, detail="Request not found")
 
     now = utcnow()
+    old_status = req.status
+    old_val_str = f"Yêu cầu #{req.id} ({req.target}): {old_status}"
+    new_val_str = f"Từ chối yêu cầu ({payload.note or 'Không ghi chú'})"
     req.status = payload.decision
     req.extra_minutes = payload.extra_minutes if (payload.decision == "approved" and req.request_type == "extend_time") else 0
     req.decision_note = payload.note
@@ -959,6 +1054,11 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, d
             changed = False
 
             if req.request_type == "extend_time" and payload.extra_minutes > 0:
+                old_lim = int(policy.daily_limit_minutes)
+                policy.daily_limit_minutes = max(0, old_lim + int(payload.extra_minutes))
+                old_val_str = f"Hạn mức {old_lim} phút (Chờ duyệt +{payload.extra_minutes}m)"
+                new_val_str = f"Duyệt +{payload.extra_minutes}m -> Hạn mức {policy.daily_limit_minutes} phút"
+
                 policy.daily_limit_minutes = max(0, int(policy.daily_limit_minutes) + int(payload.extra_minutes))
                 device = db.query(models.Device).filter(models.Device.id == req.device_id).first()
                 if device:
@@ -967,6 +1067,8 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, d
                 _next_bonus_epoch(req.device_id)
                 changed = True
             elif req.request_type == "unblock_target" and req.target:
+                old_val_str = f"Đang chặn: {req.target}"
+                new_val_str = f"Duyệt bỏ chặn: {req.target}"
                 target_clean = to_registrable_domain(req.target)
                 new_domains = [d for d in domains if to_registrable_domain(d) != target_clean]
                 new_apps = [
@@ -989,16 +1091,20 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, d
 
     db.add(
         models.AuditLog(
-            actor="parent1",
+            actor=(payload.actor or "parent1").strip(),
             action=f"request_{payload.decision}",
-            target=str(request_id),
+            target=req.device_id,
             detail_json=json.dumps({
+                "ip": _extract_client_ip(request, payload.client_ip),
+                "request_id": req.id,
                 "device_id": req.device_id,
                 "request_type": req.request_type,
                 "target": req.target,
                 "extra_minutes": req.extra_minutes,
                 "note": payload.note,
-            }),
+                "old_value": old_val_str,
+                "new_value": new_val_str,
+            }, ensure_ascii=False),
         )
     )
     db.commit()
