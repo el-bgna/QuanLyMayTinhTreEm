@@ -2,7 +2,7 @@
 chcp 65001 >nul
 set "AGENT_DIR=%~dp0"
 if "%AGENT_DIR:~-1%"=="\" set "AGENT_DIR=%AGENT_DIR:~0,-1%"
-if "%OGK_SERVER_URL%"=="" (set "SERVER_URL=http://127.0.0.1:8000") else (set "SERVER_URL=%OGK_SERVER_URL%")
+if "%OGK_SERVER_URL%"=="" (set "SERVER_URL=http://192.168.2.10:8000") else (set "SERVER_URL=%OGK_SERVER_URL%")
 
 net session >nul 2>&1
 if %errorlevel% neq 0 (

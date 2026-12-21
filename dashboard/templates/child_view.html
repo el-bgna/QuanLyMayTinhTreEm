@@ -1,61 +1,454 @@
 {% extends "base.html" %}
-{% block title %}Hôm nay em đã dùng gì{% endblock %}
+
+{% block title %}Hôm nay em đã dùng gì?{% endblock %}
+
 {% block content %}
-<div class="card">
-  <h2>Hôm nay em đã dùng gì?</h2>
-  <p>Ứng dụng này giúp ba mẹ và <strong>{{ child.name }}</strong> cùng sắp xếp thời gian học và chơi hợp lý — không phải phần mềm theo dõi lén.</p>
-  <p><strong>Tổng thời gian đã ghi nhận:</strong> {{ total_minutes }} phút | <strong>Hạn mức ngày thường:</strong> {{ child.daily_quota_weekday_min }} phút</p>
-</div>
+{% set quota = (active_quota if active_quota is defined and active_quota > 0 else (child.daily_quota_weekday_min if child.daily_quota_weekday_min > 0 else 120)) %}
+{% set raw_pct = (total_minutes * 100 // quota) %}
+{% set pct = (100 if raw_pct > 100 else raw_pct) %}
+{% set rem_min = (remaining_seconds // 60) if remaining_seconds is defined else (quota - total_minutes if quota > total_minutes else 0) %}
+{% set blocked_total = (stats.blocked_summary.total if stats and stats.blocked_summary else (blocked_count if blocked_count is defined else 0)) %}
+{% set dev_id = (device_id if device_id is defined and device_id else (child.device_id if child.device_id is defined else "")) %}
 
-<div class="card">
-  <h3>Các mục đã ghi nhận hôm nay</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Hoạt động</th>
-          <th>Tên ứng dụng / trang</th>
-          <th>Thời gian (phút)</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for ev in events %}
-        <tr>
-          <td>{{ ev.type }}</td>
-          <td>{{ ev.subject }}</td>
-          <td>{{ ev.duration_sec // 60 }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="3" class="hint-text">Hôm nay chưa có mục nào được ghi nhận.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
+<div class="card" style="background: linear-gradient(135deg, #e0f2fe 0%, #f0fdf4 100%); border: 1px solid #bae6fd;">
+  <div style="display:flex; align-items:center; gap:18px; flex-wrap:wrap;">
+    <div style="flex:0 0 auto; background:#ffffff; border-radius:20px; padding:12px; box-shadow:0 4px 10px rgba(2,132,199,0.12);">
+      <svg width="84" height="84" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="12" y="16" width="76" height="54" rx="12" fill="#38BDF8" stroke="#0284C7" stroke-width="4"/>
+        <rect x="20" y="24" width="60" height="38" rx="6" fill="#F0F9FF"/>
+        <circle cx="38" cy="40" r="4" fill="#0F172A"/>
+        <circle cx="62" cy="40" r="4" fill="#0F172A"/>
+        <path d="M40 50C43 55 57 55 60 50" stroke="#0284C7" stroke-width="3.5" stroke-linecap="round"/>
+        <path d="M36 78H64" stroke="#0284C7" stroke-width="5" stroke-linecap="round"/>
+        <path d="M50 70V78" stroke="#0284C7" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="82" cy="20" r="9" fill="#FACC15"/>
+      </svg>
+    </div>
+
+    <div style="flex:1 1 260px;">
+      <h2 id="cv-hero-title" style="margin:0 0 6px 0; color:#0f172a;">Chào {{ child.name }}! Hôm nay em đã dùng gì?</h2>
+      <p style="margin:0; color:#334155; font-size:15px;">
+        Góc minh bạch giúp em và ba mẹ cùng xem lại thời gian học tập, giải trí hôm nay một cách rõ ràng và công bằng.
+      </p>
+    </div>
+
+    <span id="cv-live-pill" style="font-size:12px; font-weight:600; padding:5px 11px; border-radius:999px; background:#ffffff; border:1px solid #cbd5e1; color:#334155;">
+      Đang đồng bộ...
+    </span>
+  </div>
+
+  <div style="display:flex; gap:14px; flex-wrap:wrap; margin:18px 0 14px 0;">
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #0284c7;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="9" fill="#E0F2FE" stroke="#0284C7" stroke-width="2"/>
+          <path d="M12 7V12L15 14" stroke="#0284C7" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <div class="stat-label">Thời gian em đã dùng</div>
+          <div id="cv-used-txt" class="stat-num" style="color:#0369a1;">{{ total_minutes }} phút</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #16a34a;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="6" width="16" height="12" rx="3" fill="#DCFCE7" stroke="#16A34A" stroke-width="2"/>
+          <path d="M21 10V14" stroke="#16A34A" stroke-width="2" stroke-linecap="round"/>
+          <rect x="6" y="9" width="8" height="6" rx="1" fill="#22C55E"/>
+        </svg>
+        <div>
+          <div class="stat-label">Thời gian còn lại hôm nay</div>
+          <div id="cv-rem-txt" class="stat-num" style="color:#15803d;">{{ rem_min }} / {{ quota }} phút</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #f59e0b;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3L4 7V12C4 16.97 7.41 21.62 12 22.8C16.59 21.62 20 16.97 20 12V7L12 3Z" fill="#FEF3C7" stroke="#D97706" stroke-width="2"/>
+          <path d="M12 8V13M12 16H12.01" stroke="#D97706" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <div class="stat-label">Lá chắn bảo vệ đã chặn</div>
+          <div id="cv-blk-txt" class="stat-num" style="color:#b45309;">{{ blocked_total }} lần</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div style="background:#ffffff; padding:12px 14px; border-radius:12px; border:1px solid #cbd5e1;">
+    <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:13px; font-weight:600; margin-bottom:6px; color:#334155;">
+      <span id="cv-pct-label">Mức sử dụng trong ngày ({{ pct }}%)</span>
+      <span id="cv-tip-label">
+        {% if pct >= 100 %}⏰ Em đã dùng hết giờ hôm nay rồi, hãy nghỉ ngơi nhé!
+        {% elif pct >= 80 %}⚡ Sắp hết giờ rồi, em nhớ lưu bài học nhé!
+        {% else %}🌟 Em vẫn còn nhiều thời gian, nhớ giữ khoảng cách với màn hình nhé!{% endif %}
+      </span>
+    </div>
+    <div style="background:#e2e8f0; border-radius:999px; height:16px; overflow:hidden;">
+      <div id="child-usage-bar" data-pct="{{ pct }}" style="width:0%; height:100%; background:#22c55e; transition: width 0.4s;"></div>
+    </div>
   </div>
 </div>
 
-<div class="card">
-  <h3>Nhật ký thay đổi luật của ba mẹ</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Khi nào</th>
-          <th>Thay đổi</th>
-          <th>Giá trị mới</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for log in logs %}
-        <tr>
-          <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
-          <td>{{ log.field_changed }}</td>
-          <td>{{ log.new_value }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="3" class="hint-text">Chưa có thay đổi luật nào.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
+<div class="grid">
+  <div class="card">
+    <h3 style="display:flex; align-items:center; gap:8px;">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <rect x="3" y="3" width="8" height="8" rx="2" fill="#38BDF8"/>
+        <rect x="13" y="3" width="8" height="8" rx="2" fill="#818CF8"/>
+        <rect x="3" y="13" width="8" height="8" rx="2" fill="#34D399"/>
+        <rect x="13" y="13" width="8" height="8" rx="2" fill="#FBBF24"/>
+      </svg>
+      Các ứng dụng em đã mở hôm nay
+    </h3>
+    <p class="hint-text">Danh sách các phần mềm em đã dùng trên máy tính:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Minh họa</th><th>Tên ứng dụng</th><th>Thời gian dùng</th></tr>
+        </thead>
+        <tbody id="cv-apps-body">
+          {% set apps = stats.top_apps if stats and stats.top_apps else [] %}
+          {% for a in apps %}
+          <tr>
+            <td style="width:90px;"><span style="display:inline-flex; align-items:center; gap:6px; background:#e0f2fe; color:#0369a1; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">💻 Ứng dụng</span></td>
+            <td><strong>{{ a.name }}</strong></td>
+            <td>
+              {% set mins = (a.duration_sec // 60) %}
+              {% if mins > 0 %}Khoảng {{ mins }} phút{% else %}Dưới 1 phút{% endif %}
+              {% if a.blocked_count and a.blocked_count > 0 %}<span style="color:#d97706; font-size:12px;">(đã tạm khóa {{ a.blocked_count }} lần)</span>{% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Hôm nay em chưa mở ứng dụng nào được ghi nhận.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="display:flex; align-items:center; gap:8px;">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="9" fill="#DCFCE7" stroke="#16A34A" stroke-width="2"/>
+        <path d="M3 12H21M12 3C14.5 5.5 15.5 8.5 15.5 12C15.5 15.5 14.5 18.5 12 21C9.5 18.5 8.5 15.5 8.5 12C8.5 8.5 9.5 5.5 12 3Z" stroke="#16A34A" stroke-width="1.8"/>
+      </svg>
+      Các trang web em đã ghé thăm
+    </h3>
+    <p class="hint-text">Tên các trang web chính mà trình duyệt đã truy cập:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Minh họa</th><th>Địa chỉ trang web</th><th>Trạng thái</th></tr>
+        </thead>
+        <tbody id="cv-domains-body">
+          {% set doms = stats.top_domains if stats and stats.top_domains else [] %}
+          {% for d in doms %}
+          <tr>
+            <td style="width:90px;">
+              {% if d.blocked_count and d.blocked_count > 0 %}
+              <span style="display:inline-flex; align-items:center; gap:6px; background:#fef3c7; color:#b45309; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🛡️ Tạm chặn</span>
+              {% else %}
+              <span style="display:inline-flex; align-items:center; gap:6px; background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🌐 Trang web</span>
+              {% endif %}
+            </td>
+            <td><strong>{{ d.domain }}</strong></td>
+            <td>
+              {% if d.blocked_count and d.blocked_count > 0 %}Trang này đang tạm khóa theo quy định của ba mẹ ({{ d.blocked_count }} lần)
+              {% else %}Đã truy cập bình thường ({{ d.query_count }} lượt){% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   </div>
 </div>
+
+<div class="grid">
+  <div class="card">
+    <h3>🛡️ Các lần lá chắn bảo vệ hoạt động</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Minh họa</th><th>Nội dung</th><th>Giải thích cho em</th></tr>
+        </thead>
+        <tbody id="cv-blocked-body">
+          {% set blocked_evs = [] %}
+          {% for ev in events %}
+            {% if "block" in ev.type or ev.type == "daily_limit_reached" %}
+              {% set _ = blocked_evs.append(ev) %}
+            {% endif %}
+          {% endfor %}
+          {% for ev in blocked_evs %}
+          <tr>
+            <td><span style="background:#fee2e2; color:#b91c1c; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600;">⛔ Đã chặn</span></td>
+            <td><strong>{{ ev.subject }}</strong></td>
+            <td>
+              {% if "domain" in ev.type %}Trang web này nằm trong danh sách tạm khóa của ba mẹ.
+              {% elif "app" in ev.type %}Ứng dụng này đang tạm khóa để em tập trung học tập.
+              {% else %}Đã hết thời gian sử dụng máy tính trong ngày.{% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Tuyệt vời! Hôm nay em không mở trang web hay ứng dụng bị chặn nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>💬 Thay đổi từ ba mẹ hôm nay</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Lúc</th><th>Ba mẹ đã làm gì?</th></tr>
+        </thead>
+        <tbody id="cv-changes-body">
+          {% for log in logs %}
+          <tr>
+            <td style="width:95px;">{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+            <td>
+              <strong>{{ log.field_changed }}</strong>
+              <div class="hint-text" style="font-size:12px;">Chi tiết: {{ log.new_value }}</div>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="2" class="hint-text">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="background:#f8fafc; border:1px dashed #94a3b8;">
+  <h3 style="margin-top:0;">🔒 Quyền riêng tư của em luôn được tôn trọng</h3>
+  <p style="margin-bottom:0; color:#334155;">
+    Ứng dụng chỉ thống kê <strong>tên ứng dụng</strong>, <strong>tên trang web chính</strong> và <strong>tổng thời gian dùng máy</strong>.
+    Ba mẹ và hệ thống <strong>KHÔNG</strong> đọc tin nhắn riêng, <strong>KHÔNG</strong> lưu mật khẩu, và <strong>KHÔNG</strong> chụp lén màn hình của em.
+  </p>
+</div>
+
+<script>
+(function () {
+  var CHILD_NAME = {{ (child.name or "Bé") | tojson }};
+  var DEVICE_ID = {{ dev_id | tojson }};
+  var POLL_MS = 3000;
+  var lastSig = "";
+  var inFlight = false;
+
+  var API_URL = DEVICE_ID
+    ? ("/api/child-view/" + encodeURIComponent(DEVICE_ID))
+    : "/api/child-view";
+
+  function esc(s) {
+    var amp = String.fromCharCode(38);
+    var quot = String.fromCharCode(34);
+    var apos = String.fromCharCode(39);
+    var lt = String.fromCharCode(60);
+    var gt = String.fromCharCode(62);
+    return String(s == null ? "" : s)
+      .split(amp).join(amp + "amp;")
+      .split(lt).join(amp + "lt;")
+      .split(gt).join(amp + "gt;")
+      .split(quot).join(amp + "quot;")
+      .split(apos).join(amp + "#39;");
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var dd = String(d.getDate()).padStart(2, "0");
+    var mm = String(d.getMonth() + 1).padStart(2, "0");
+    var hh = String(d.getHours()).padStart(2, "0");
+    var mi = String(d.getMinutes()).padStart(2, "0");
+    return dd + "/" + mm + " " + hh + ":" + mi;
+  }
+
+  function formatParentChange(c) {
+    var action = String((c && (c.action || c.field_changed)) || "").trim();
+    var raw = String((c && (c.new_value || c.detail)) || "").trim();
+    var lower = (action + " " + raw).toLowerCase();
+
+    var title = "Ba mẹ đã cập nhật cài đặt cho em";
+    if (lower.indexOf("wipe_acked") !== -1 || lower.indexOf("wipe") !== -1) {
+      title = "Máy đã dọn sạch dữ liệu cũ";
+    } else if (lower.indexOf("unlock") !== -1 || lower.indexOf("add_15m") !== -1 || lower.indexOf("mở khóa") !== -1) {
+      title = "Ba mẹ đã mở khóa và cộng thêm giờ";
+    } else if (lower.indexOf("lock_now") !== -1 || lower.indexOf("khóa") !== -1) {
+      title = "Ba mẹ đã tạm khóa máy để em nghỉ ngơi";
+    } else if (lower.indexOf("delete_child_data") !== -1 || lower.indexOf("xóa lịch sử") !== -1) {
+      title = "Ba mẹ đã xóa lịch sử hoạt động cũ";
+    } else if (lower.indexOf("update_policy") !== -1 || lower.indexOf("sync_policy") !== -1 || lower.indexOf("quy tắc") !== -1) {
+      title = "Ba mẹ đã cập nhật quy tắc & hạn mức";
+    } else if (lower.indexOf("request_approved") !== -1) {
+      title = "Ba mẹ đã đồng ý yêu cầu của em";
+    } else if (lower.indexOf("request_rejected") !== -1) {
+      title = "Ba mẹ chưa đồng ý yêu cầu lần này";
+    } else if (raw && raw !== action && !/^[a-z0-9_]+$/i.test(raw)) {
+      title = raw;
+    }
+
+    var detail = "";
+    var limitMatch = raw.match(/limit=(\d+)m(?:\s*\(v(\d+)\))?/i);
+    if (limitMatch) {
+      detail = "Thời gian tối đa hôm nay là " + limitMatch[1] + " phút";
+    } else if (raw.indexOf("Hạn mức:") !== -1 || raw.indexOf("Hạn mức ") !== -1) {
+      detail = raw.replace(/\s*\(v\d+\)/gi, "");
+    } else if (lower.indexOf("wipe_acked") !== -1) {
+      detail = "Đã xác nhận xóa xong trên máy của em";
+    } else if (lower.indexOf("xóa") !== -1 && lower.indexOf("sự kiện") !== -1) {
+      detail = "Đã dọn bớt nhật ký cũ cho gọn";
+    } else if (raw && raw !== action && raw !== title && !/^[a-z0-9_]+$/i.test(raw)) {
+      detail = raw;
+    }
+
+    return { title: title, detail: detail };
+  }
+
+  function applyBar(pct) {
+    var bar = document.getElementById("child-usage-bar");
+    if (!bar) return;
+    var p = Math.max(0, Math.min(100, Number(pct || 0)));
+    bar.style.width = p + "%";
+    bar.style.background = p >= 90 ? "#ef4444" : (p >= 75 ? "#f59e0b" : "#22c55e");
+  }
+
+  function renderChanges(changes) {
+    var body = document.getElementById("cv-changes-body");
+    if (!body) return;
+    var list = Array.isArray(changes) ? changes : [];
+    body.innerHTML = list.length
+      ? list.map(function (c) {
+          var info = formatParentChange(c);
+          var sub = info.detail
+            ? '<div class="hint-text" style="font-size:12px;">Chi tiết: ' + esc(info.detail) + "</div>"
+            : "";
+          return '<tr><td style="width:95px;">' + esc(fmtDateTime(c.created_at)) + "</td><td><strong>" + esc(info.title) + "</strong>" + sub + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="2" class="hint-text">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>';
+  }
+
+  function renderPayload(d) {
+    var stats = d.stats || {};
+    var blockedSummary = stats.blocked_summary || {};
+    var totalMin = Number(d.total_minutes != null ? d.total_minutes : Math.floor((d.used_seconds || 0) / 60));
+    var quota = Math.max(1, Number(d.active_quota || 120));
+    var remMin = Number(d.remaining_minutes != null ? d.remaining_minutes : Math.floor((d.remaining_seconds || 0) / 60));
+    var blkTotal = Number(blockedSummary.total != null ? blockedSummary.total : (d.blocked_count || 0));
+    var pct = Math.max(0, Math.min(100, Math.round((totalMin * 100) / quota)));
+
+    var hero = document.getElementById("cv-hero-title");
+    if (hero) hero.textContent = "Chào " + (d.child_name || CHILD_NAME) + "! Hôm nay em đã dùng gì?";
+    document.getElementById("cv-used-txt").textContent = totalMin + " phút";
+    document.getElementById("cv-rem-txt").textContent = remMin + " / " + quota + " phút";
+    document.getElementById("cv-blk-txt").textContent = blkTotal + " lần";
+    document.getElementById("cv-pct-label").textContent = "Mức sử dụng trong ngày (" + pct + "%)";
+    document.getElementById("cv-tip-label").textContent =
+      pct >= 100 ? "⏰ Em đã dùng hết giờ hôm nay rồi, hãy nghỉ ngơi nhé!"
+      : pct >= 80 ? "⚡ Sắp hết giờ rồi, em nhớ lưu bài học nhé!"
+      : "🌟 Em vẫn còn nhiều thời gian, nhớ giữ khoảng cách với màn hình nhé!";
+    applyBar(pct);
+
+    var pill = document.getElementById("cv-live-pill");
+    if (pill) pill.textContent = d.is_online === false ? "⚪ Ngoại tuyến" : "🟢 Tự động cập nhật";
+
+    var apps = Array.isArray(stats.top_apps) ? stats.top_apps : [];
+    document.getElementById("cv-apps-body").innerHTML = apps.length
+      ? apps.map(function (a) {
+          var mins = Math.floor(Number(a.duration_sec || 0) / 60);
+          var extra = a.blocked_count > 0 ? ' <span style="color:#d97706; font-size:12px;">(đã tạm khóa ' + esc(a.blocked_count) + " lần)</span>" : "";
+          return '<tr><td style="width:90px;"><span style="display:inline-flex; align-items:center; gap:6px; background:#e0f2fe; color:#0369a1; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">💻 Ứng dụng</span></td><td><strong>' + esc(a.name) + "</strong></td><td>" + (mins > 0 ? ("Khoảng " + mins + " phút") : "Dưới 1 phút") + extra + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="3" class="hint-text">Hôm nay em chưa mở ứng dụng nào được ghi nhận.</td></tr>';
+
+    var doms = Array.isArray(stats.top_domains) ? stats.top_domains : [];
+    document.getElementById("cv-domains-body").innerHTML = doms.length
+      ? doms.map(function (x) {
+          var blk = Number(x.blocked_count || 0) > 0;
+          var badge = blk
+            ? '<span style="display:inline-flex; align-items:center; gap:6px; background:#fef3c7; color:#b45309; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🛡️ Tạm chặn</span>'
+            : '<span style="display:inline-flex; align-items:center; gap:6px; background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🌐 Trang web</span>';
+          var txt = blk ? ("Trang này đang tạm khóa theo quy định của ba mẹ (" + esc(x.blocked_count) + " lần)") : ("Đã truy cập bình thường (" + esc(x.query_count || 0) + " lượt)");
+          return '<tr><td style="width:90px;">' + badge + "</td><td><strong>" + esc(x.domain) + "</strong></td><td>" + txt + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>';
+
+    var rawEvents = Array.isArray(d.events) ? d.events : [];
+    var blks = rawEvents.filter(function (ev) {
+      var t = String((ev && ev.type) || "");
+      return t.indexOf("block") !== -1 || t === "daily_limit_reached" || t === "locked";
+    });
+    document.getElementById("cv-blocked-body").innerHTML = blks.length
+      ? blks.map(function (ev) {
+          var t = String(ev.type || "");
+          var reason = t.indexOf("domain") !== -1 ? "Trang web này nằm trong danh sách tạm khóa của ba mẹ."
+            : (t.indexOf("app") !== -1 ? "Ứng dụng này đang tạm khóa để em tập trung học tập." : "Đã hết thời gian sử dụng máy tính trong ngày.");
+          return '<tr><td><span style="background:#fee2e2; color:#b91c1c; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600;">⛔ Đã chặn</span></td><td><strong>' + esc(ev.subject) + "</strong></td><td>" + esc(reason) + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="3" class="hint-text">Tuyệt vời! Hôm nay em không mở trang web hay ứng dụng bị chặn nào.</td></tr>';
+
+    renderChanges(d.logs || []);
+  }
+
+  (function normalizeInitialSsrRows() {
+    var body = document.getElementById("cv-changes-body");
+    if (!body) return;
+    Array.prototype.forEach.call(body.querySelectorAll("tr"), function (tr) {
+      var tds = tr.querySelectorAll("td");
+      if (tds.length < 2) return;
+      var strong = tds[1].querySelector("strong");
+      var hint = tds[1].querySelector(".hint-text");
+      if (!strong) return;
+      var info = formatParentChange({
+        action: strong.textContent,
+        new_value: hint ? hint.textContent.replace(/^Chi tiết:\s*/i, "") : ""
+      });
+      strong.textContent = info.title;
+      if (hint) {
+        if (info.detail) hint.textContent = "Chi tiết: " + info.detail;
+        else hint.remove();
+      }
+    });
+  })();
+
+  async function tick() {
+    if (inFlight) return;
+    inFlight = true;
+    var pill = document.getElementById("cv-live-pill");
+    try {
+      var res = await fetch(API_URL, { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) {
+        if (pill) pill.textContent = "Lỗi HTTP " + res.status;
+        return;
+      }
+      var data = await res.json();
+      var sig = JSON.stringify(data);
+      if (sig !== lastSig) {
+        lastSig = sig;
+        renderPayload(data);
+      } else if (pill) {
+        pill.textContent = data.is_online === false ? "⚪ Ngoại tuyến" : "🟢 Tự động cập nhật";
+      }
+    } catch (_e) {
+      if (pill) pill.textContent = "⏸ Đang thử đồng bộ lại...";
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  applyBar({{ pct }});
+  tick();
+  setInterval(tick, POLL_MS);
+})();
+</script>
 {% endblock %}

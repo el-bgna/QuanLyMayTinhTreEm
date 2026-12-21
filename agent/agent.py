@@ -349,14 +349,22 @@ def apply_hosts_block(blocked_domains: list[str]) -> bool:
         if domains:
             cleaned.append(HOSTS_MARKER_START)
             for domain in domains:
-                cleaned.append(f"127.0.0.1 {domain}")
-                cleaned.append(f"127.0.0.1 www.{domain}")
+                hosts_to_block = [domain, f"www.{domain}"]
+                if domain == "youtube.com":
+                    hosts_to_block.extend(["m.youtube.com", "youtu.be", "youtubei.googleapis.com"])
+                elif domain == "facebook.com":
+                    hosts_to_block.extend(["m.facebook.com", "web.facebook.com", "fb.com"])
+
+                for h in hosts_to_block:
+                    cleaned.append(f"127.0.0.1 {h}")
+                    cleaned.append(f"::1 {h}")
             cleaned.append(HOSTS_MARKER_END)
 
         new_content = "\n".join(cleaned) + "\n"
         HOSTS_PATH.write_text(new_content, encoding="utf-8")
         _sync_firewall_block(domains)
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True)
+        print(f"[agent] Da cap nhat file hosts & firewall cho {len(domains)} ten mien: {domains}")
         return True
     except PermissionError:
         print("[agent] Canh bao: Can chay terminal voi quyen Administrator de sua file hosts/firewall.")
@@ -551,7 +559,22 @@ def start_local_tray_bridge(
             pass
 
         def do_GET(self):
-            if self.path == "/local-status":
+            clean_path = self.path.split("?", 1)[0]
+            if clean_path in {"/child-view", "/child-view.html"}:
+                view_path = BASE_DIR / "child_local_view.html"
+                if not view_path.exists():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = view_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if clean_path == "/local-status":
                 with cfg_lock:
                     policy_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
                     limit_min = int(policy_obj.get("daily_limit_minutes", 120))
@@ -561,12 +584,24 @@ def start_local_tray_bridge(
                     pending_notifs = list(state_ref.get("pending_notifications", []))
                     state_ref["pending_notifications"] = []
 
+                    remote = state_ref.get("remote_summary") if isinstance(state_ref.get("remote_summary"), dict) else {}
+                    stats = remote.get("stats") if isinstance(remote.get("stats"), dict) else {}
+                    blocked_summary = stats.get("blocked_summary") if isinstance(stats.get("blocked_summary"), dict) else {}
+
                     payload = {
+                        "child_name": remote.get("child_name") or cfg.get("child_name") or "Bé",
+                        "hostname": remote.get("hostname") or (socket.gethostname() or "win11-client"),
                         "remaining_seconds": rem_sec,
                         "used_seconds": used_sec,
                         "remaining_minutes": rem_sec // 60,
                         "used_minutes": used_sec // 60,
                         "daily_limit_minutes": limit_min,
+                        "blocked_count": int(blocked_summary.get("total", 0)),
+                        "top_apps": stats.get("top_apps") or [],
+                        "top_domains": stats.get("top_domains") or [],
+                        "blocked_events": remote.get("blocked_events") or [],
+                        "parent_changes": remote.get("parent_changes") or [],
+                        "stats_source": "server" if remote else "local",
                         "is_online": bool(state_ref.get("is_online", False)),
                         "is_paused": bool(state_ref.get("is_paused", False)),
                         "recent_usage": list(state_ref.get("recent_usage", []))[-15:],
@@ -641,6 +676,34 @@ def start_local_tray_bridge(
 
     server = ThreadingLocalHTTPServer(("127.0.0.1", 8765), LocalHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def get_foreground_app_name() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid.value}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        for row in proc.stdout.splitlines():
+            parts = [p.strip('"') for p in row.split('","')]
+            if parts and parts[0].lower().endswith(".exe"):
+                exe = parts[0].lower()
+                if exe not in {"shellexperiencehost.exe", "searchhost.exe", "lockapp.exe"}:
+                    return exe
+    except Exception:
+        pass
+    return ""
 
 
 def main() -> None:
@@ -732,6 +795,8 @@ def main() -> None:
         "is_paused": False,
         "recent_usage": [],
         "pending_notifications": [],
+        "remote_summary": {},
+        "last_summary_mono": 0.0,
         "force_sync": False,
         "reset_warnings": False,
         "force_locked": False,
@@ -771,6 +836,7 @@ def main() -> None:
         init_pol.get("blocked_domains", []),
         bool(init_pol.get("safesearch_enabled", True)),
     )
+    apply_hosts_block(init_pol.get("blocked_domains", []))
     dns_proxy.start()
 
     def enqueue_event(event_type: str, target: str, duration_sec: int = 0, detail: dict | None = None) -> None:
@@ -977,6 +1043,7 @@ def main() -> None:
                         cfg["last_wipe_nonce"] = wipe_nonce
                         _clear_bonus_state()
                         state_ref["force_locked"] = False
+                        state_ref["remote_summary"] = {}
                         new_events.clear()
                         warned_marks.clear()
                         grace_started_mono = None
@@ -1078,6 +1145,20 @@ def main() -> None:
 
             state_ref["is_online"] = server_online
 
+            if server_online and (now_mono - float(state_ref.get("last_summary_mono", 0.0)) >= 5.0):
+                state_ref["last_summary_mono"] = now_mono
+                try:
+                    summary = api_request(
+                        f"{server_url}/child-summary/{device_id}",
+                        method="GET",
+                        token=token,
+                        timeout=4.0,
+                    )
+                    if isinstance(summary, dict):
+                        state_ref["remote_summary"] = summary
+                except Exception:
+                    pass
+
             if now_mono - last_inventory_sync >= INVENTORY_SYNC_INTERVAL_SEC:
                 last_inventory_sync = now_mono
                 collect_fn = getattr(app_blocker, "collect_running_app_inventory", None)
@@ -1105,10 +1186,12 @@ def main() -> None:
                         print(f"[agent] Chua gui duoc danh sach ung dung SHA-256: {exc}")
 
             if server_online and elapsed > 0 and not is_idle and not clock_shifted_back:
+                fg_app = get_foreground_app_name()
+                target_name = fg_app if fg_app else (socket.gethostname() or "win11-client")
                 new_events.append({
                     "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
                     "event_type": "active_session",
-                    "target": socket.gethostname() or "win11-client",
+                    "target": target_name,
                     "occurred_at": utcnow_iso(),
                     "detail": {"duration_sec": elapsed},
                 })

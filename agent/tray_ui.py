@@ -1,11 +1,15 @@
 import json
+from pathlib import Path
+import subprocess
 import threading
 import time
-import urllib.request
 import tkinter as tk
 from tkinter import messagebox
-import pystray
+import urllib.request
+import webbrowser
+
 from PIL import Image, ImageDraw
+import pystray
 
 LOCAL_AGENT_API = "http://127.0.0.1:8765"
 
@@ -566,31 +570,18 @@ class ChildTrayApp:
         self.root.wait_window(dlg)
 
     def open_usage_window(self):
-        snap = self._snapshot_status()
-        win = tk.Toplevel(self.root)
-        win.title("Hôm nay em đã dùng gì?")
-        win.geometry("440x340")
-        win.configure(bg="#ffffff")
-
-        tk.Label(
-            win,
-            text="Nhật ký hoạt động hôm nay của em",
-            font=("Segoe UI", 12, "bold"),
-            bg="#ffffff",
-            fg="#0f172a",
-        ).pack(pady=10)
-
-        text_box = tk.Text(win, font=("Segoe UI", 10), bg="#f8fafc", height=14, width=48)
-        text_box.pack(padx=15, pady=5)
-
-        usage_list = snap["recent_usage"]
-        if not usage_list:
-            text_box.insert("end", "Hôm nay chưa có dữ liệu hoạt động nào được ghi nhận.\n")
-        else:
-            for item in usage_list:
-                text_box.insert("end", f"• {item}\n")
-
-        text_box.config(state="disabled")
+        url = f"{LOCAL_AGENT_API}/child-view"
+        for exe in (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ):
+            if Path(exe).exists():
+                try:
+                    subprocess.Popen([exe, f"--app={url}"])
+                    return
+                except Exception:
+                    pass
+        webbrowser.open(url)
 
     def open_privacy_window(self):
         win = tk.Toplevel(self.root)

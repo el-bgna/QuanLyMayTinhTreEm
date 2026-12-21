@@ -138,6 +138,12 @@ def get_current_user(request: Request) -> dict[str, Any] | None:
         return None
     return USERS.get(rec["email"])
 
+def get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
 
 def verify_form_csrf(request: Request, csrf_token: str) -> None:
     rec = get_session_record(request)
@@ -190,13 +196,16 @@ def _extract_minutes_from_target(target: str | None) -> int:
     return 15
 
 
-def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
+def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None) -> dict[str, Any]:
+    weekday_limit = 120
+    weekend_limit = 120
     user_info = USERS.get(user_email) or {}
     devices: list[dict[str, Any]] = []
     raw_events: list[dict[str, Any]] = []
     raw_requests: list[dict[str, Any]] = []
     raw_logs: list[dict[str, Any]] = []
     policy_data: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
 
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
         try:
@@ -206,15 +215,41 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         except httpx.HTTPError:
             devices = []
 
-        selected_id = SELECTED_DEVICE.get(user_email)
-        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
-        active_device_id = (
-            selected_id
-            if selected_id in device_ids
-            else (device_ids[0] if device_ids else None)
+        # Sắp xếp thiết bị: luôn đưa thiết bị có last_seen mới nhất (đang Online) lên đầu tiên
+        devices.sort(
+            key=lambda d: parse_dt(d.get("last_seen")).timestamp() if d.get("last_seen") else 0.0,
+            reverse=True,
         )
+
+        device_ids = [d["device_id"] for d in devices if d.get("device_id")]
+        selected_id = requested_device_id or SELECTED_DEVICE.get(user_email)
+
+        # Kiểm tra xem thiết bị đang chọn có còn Online (gửi heartbeat trong 15s gần đây) không
+        now_check = datetime.now(timezone.utc)
+        selected_dev_obj = next((d for d in devices if d.get("device_id") == selected_id), None)
+        selected_is_online = False
+        if selected_dev_obj and selected_dev_obj.get("last_seen"):
+            ls = parse_dt(selected_dev_obj["last_seen"])
+            if ls.tzinfo is None:
+                ls = ls.replace(tzinfo=timezone.utc)
+            selected_is_online = (now_check - ls).total_seconds() <= 15
+
+        if requested_device_id and requested_device_id in device_ids:
+            active_device_id = requested_device_id
+        elif selected_id in device_ids and selected_is_online:
+            active_device_id = selected_id
+        else:
+            # Tự động chuyển sang thiết bị mới nhất đang Online (devices[0])
+            active_device_id = device_ids[0] if device_ids else None
+
         if active_device_id:
             SELECTED_DEVICE[user_email] = active_device_id
+            try:
+                r_st = client.get(f"/stats/{active_device_id}", params={"days": 7})
+                if r_st.status_code == 200:
+                    stats_data = r_st.json()
+            except httpx.HTTPError:
+                stats_data = None
         else:
             SELECTED_DEVICE.pop(user_email, None)
 
@@ -245,9 +280,12 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
                 all_logs = r_log.json()
+                allowed_targets = {f"child:{user_info.get('child_id')}"}
+                if active_device_id:
+                    allowed_targets.add(active_device_id)
                 raw_logs = [
                     x for x in all_logs
-                    if not active_device_id or x.get("target") in (active_device_id, f"child:{user_info.get('child_id')}")
+                    if x.get("target") in allowed_targets or x.get("actor") == user_email
                 ]
         except httpx.HTTPError:
             raw_logs = []
@@ -260,7 +298,6 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         if policy_data and policy_data.get("daily_limit_minutes") is not None
         else 120
     )
-    saved_quota = QUOTA_BY_DEVICE.get(active_device_id or "", {})
     is_weekend_now = datetime.now().weekday() >= 5
 
     if policy_data and policy_data.get("daily_limit_minutes") is not None:
@@ -343,7 +380,7 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
     )
     if last_seen_dt is not None and last_seen_dt.tzinfo is None:
         last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
-    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 8)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 15)
     agent_status = active_device.get("agent_status") if active_device else ""
     is_paused = bool(active_device and is_fresh and agent_status == "paused")
     is_online = bool(
@@ -386,30 +423,46 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
             }
         )
 
+    ACTION_LABELS = {
+        "update_policy": "Cập nhật quy tắc & hạn mức",
+        "ws_cmd_lock_now": "Khóa máy từ xa",
+        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
+        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
+        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
+        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
+        "request_approved": "Duyệt yêu cầu của bé",
+        "request_rejected": "Từ chối yêu cầu của bé",
+        "delete_child_data": "Xóa lịch sử hoạt động",
+    }
+
     logs_view = []
     for item in raw_logs:
         dt = parse_dt(item.get("created_at"))
         detail = item.get("detail") or {}
         action = item.get("action") or "update"
-        if "daily_limit_minutes" in detail:
+        action_label = ACTION_LABELS.get(action, action)
+        old_val = detail.get("old_value") or "-"
+
+        if detail.get("new_value"):
+            new_val = detail["new_value"]
+        elif "daily_limit_minutes" in detail:
             new_val = f"limit={detail.get('daily_limit_minutes')}m (v{detail.get('policy_version')})"
         elif action == "delete_child_data":
             new_val = f"xóa {detail.get('deleted_events', 0)} sự kiện"
-        elif action == "ws_cmd_unlock_now":
-            new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
-        elif action == "ws_cmd_add_15m":
+        elif action in {"ws_cmd_unlock_now", "ws_cmd_add_15m"}:
             new_val = f"+{detail.get('extra_minutes', 15)}m -> limit={detail.get('daily_limit_minutes', '?')}m"
         elif action == "ws_cmd_lock_now":
             new_val = "khóa máy ngay"
         else:
             new_val = f"+{detail.get('extra_minutes', 0)}m ({detail.get('note') or ''})"
+
         logs_view.append(
             {
                 "created_at": dt,
                 "actor": item.get("actor") or "parent1",
-                "ip_address": detail.get("ip") or item.get("target") or "-",
-                "field_changed": action,
-                "old_value": "-",
+                "ip_address": detail.get("ip") or "-",
+                "field_changed": action_label,
+                "old_value": old_val,
                 "new_value": new_val,
             }
         )
@@ -445,8 +498,14 @@ def fetch_dashboard_data(user_email: str) -> dict[str, Any]:
         "events": events,
         "requests": requests_view,
         "logs": logs_view,
+        "stats": stats_data or {
+            "daily_series": [],
+            "weekly_series": [],
+            "top_apps": [],
+            "top_domains": [],
+            "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+        },
     }
-
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -643,16 +702,17 @@ def live_feeds(request: Request):
             }
             for log in data["logs"]
         ],
+        "stats": data["stats"],
     }
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def parent_dashboard(request: Request):
+def parent_dashboard(request: Request, device_id: str | None = None):
     rec = get_session_record(request)
     user = get_current_user(request)
     if not user or not rec:
         return RedirectResponse("/login", status_code=302)
-    data = fetch_dashboard_data(user["email"])
+    data = fetch_dashboard_data(user["email"], requested_device_id=device_id)
     return render_page(
         request,
         "parent_dashboard.html",
@@ -690,6 +750,8 @@ def update_policy(
                     "blocked_domains": parse_csv_list(blocked_domains),
                     "blocked_apps": parse_csv_list(blocked_apps),
                     "safesearch_enabled": True,
+                    "actor": user["email"],             
+                    "client_ip": get_client_ip(request), 
                 },
             )
     return RedirectResponse("/dashboard", status_code=302)
@@ -711,7 +773,15 @@ def send_device_command(
         payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
         try:
             with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
-                r = client.post(f"/commands/{device_id}", json={"action": action, "payload": payload})
+                r = client.post(
+                    f"/commands/{device_id}",
+                    json={
+                        "action": action,
+                        "payload": payload,
+                        "actor": user["email"],              # <-- THÊM
+                        "client_ip": get_client_ip(request), # <-- THÊM
+                    },
+                )
                 if r.status_code >= 400:
                     print(f"[dash][CMD] Loi {r.status_code} cho {device_id} ({action}): {r.text}")
         except httpx.HTTPError as exc:
@@ -752,6 +822,8 @@ def decide_request(
                             "decision": decision,
                             "extra_minutes": extra_min,
                             "note": f"Duyệt thêm {_format_minutes_label(extra_min)} từ Dashboard",
+                            "actor": user["email"],
+                            "client_ip": get_client_ip(request),
                         },
                     )
             except httpx.HTTPError:
@@ -786,7 +858,10 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
                 for d in r_dev.json():
                     if int(d.get("child_id", -1)) == int(child_id):
                         QUOTA_BY_DEVICE.pop(d.get("device_id", ""), None)
-            client.delete(f"/children/{child_id}/data", params={"parent_email": user["email"]})
+            client.delete(
+                f"/children/{child_id}/data",
+                params={"parent_email": user["email"], "client_ip": get_client_ip(request)},
+            )
     except httpx.HTTPError:
         pass
     return RedirectResponse("/dashboard", status_code=302)
@@ -828,6 +903,188 @@ def create_enroll_code_for_user(request: Request):
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
 
+def _serialize_child_view_payload(
+    *,
+    child: dict[str, Any],
+    total_minutes: int,
+    used_seconds: int,
+    remaining_seconds: int,
+    bonus_remaining_seconds: int,
+    blocked_count: int,
+    is_online: bool,
+    is_paused: bool,
+    events: list[dict[str, Any]],
+    logs: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> dict[str, Any]:
+    quota = get_active_quota(child)
+    return {
+        "child_name": child.get("name") or "Bé",
+        "device_id": child.get("device_id") or "",
+        "total_minutes": int(total_minutes),
+        "used_seconds": int(used_seconds),
+        "remaining_seconds": int(remaining_seconds),
+        "remaining_minutes": max(0, int(remaining_seconds) // 60),
+        "bonus_remaining_seconds": int(bonus_remaining_seconds),
+        "active_quota": int(quota),
+        "blocked_count": int(blocked_count),
+        "is_online": bool(is_online),
+        "is_paused": bool(is_paused),
+        "stats": stats,
+        "events": [
+            {
+                "type": ev.get("type") or "event",
+                "subject": ev.get("subject") or "-",
+                "duration_sec": int(ev.get("duration_sec") or 0),
+                "ts": ev["ts"].isoformat() if hasattr(ev.get("ts"), "isoformat") else ev.get("ts"),
+            }
+            for ev in events
+        ],
+        "logs": [
+            {
+                "created_at": (
+                    log["created_at"].isoformat()
+                    if hasattr(log.get("created_at"), "isoformat")
+                    else str(log.get("created_at") or "")
+                ),
+                "actor": log.get("actor") or "",
+                "field_changed": log.get("field_changed") or "",
+                "new_value": log.get("new_value") or "",
+            }
+            for log in logs
+        ],
+    }
+
+
+@app.get("/api/child-view")
+def api_child_view(request: Request, device_id: str | None = None):
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    data = fetch_dashboard_data(user["email"], requested_device_id=device_id)
+    return _serialize_child_view_payload(
+        child=data["child"],
+        total_minutes=data["total_minutes"],
+        used_seconds=data["used_seconds"],
+        remaining_seconds=data["remaining_seconds"],
+        bonus_remaining_seconds=data["bonus_remaining_seconds"],
+        blocked_count=data["blocked_count"],
+        is_online=data["is_online"],
+        is_paused=data["is_paused"],
+        events=data["events"],
+        logs=data["logs"],
+        stats=data["stats"],
+    )
+
+
+@app.get("/api/child-view/{device_id}")
+def api_child_view_by_device(device_id: str):
+    raw_events: list[dict[str, Any]] = []
+    raw_logs: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+    device_info: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_dev = client.get("/devices")
+            if r_dev.status_code == 200:
+                device_info = next((d for d in r_dev.json() if d.get("device_id") == device_id), None)
+            r_pol = client.get(f"/policy/{device_id}")
+            if r_pol.status_code == 200:
+                policy_data = r_pol.json()
+            r_ev = client.get("/events", params={"device_id": device_id, "limit": 200})
+            if r_ev.status_code == 200:
+                raw_events = r_ev.json()
+            r_st = client.get(f"/stats/{device_id}", params={"days": 7})
+            if r_st.status_code == 200:
+                stats_data = r_st.json()
+            r_log = client.get("/audit-logs", params={"limit": 50})
+            if r_log.status_code == 200:
+                child_target = f"child:{device_info.get('child_id')}" if device_info else ""
+                raw_logs = [x for x in r_log.json() if x.get("target") in (device_id, child_target)]
+        except httpx.HTTPError:
+            pass
+
+    if not device_info:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+
+    total_sec = max(0, int(device_info.get("uptime_sec") or 0))
+    daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
+
+    blocked_count = 0
+    events = []
+    for e in raw_events:
+        ev_type = (e.get("event_type") or "event").strip()
+        if "block" in ev_type:
+            blocked_count += 1
+        events.append(
+            {
+                "ts": parse_dt(e.get("occurred_at") or e.get("ts")),
+                "type": ev_type,
+                "subject": e.get("target") or "-",
+                "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
+            }
+        )
+
+    ACTION_LABELS = {
+        "update_policy": "Cập nhật quy tắc & hạn mức",
+        "ws_cmd_lock_now": "Khóa máy từ xa",
+        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
+        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
+        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
+        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
+        "request_approved": "Duyệt yêu cầu của bé",
+        "request_rejected": "Từ chối yêu cầu của bé",
+        "delete_child_data": "Xóa lịch sử hoạt động",
+    }
+
+    logs_view = []
+    for item in raw_logs:
+        detail = item.get("detail") or {}
+        action = item.get("action") or "update"
+        logs_view.append(
+            {
+                "created_at": parse_dt(item.get("created_at")),
+                "actor": item.get("actor") or "parent1",
+                "field_changed": ACTION_LABELS.get(action, action),
+                "new_value": detail.get("new_value") or json.dumps(detail, ensure_ascii=False),
+            }
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    last_seen_dt = parse_dt(device_info.get("last_seen")) if device_info.get("last_seen") else None
+    if last_seen_dt and last_seen_dt.tzinfo is None:
+        last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 15)
+    agent_status = device_info.get("agent_status") or ""
+
+    child = {
+        "id": device_info.get("child_id", 1),
+        "device_id": device_id,
+        "name": device_info.get("hostname") or "Thiết bị của em",
+        "daily_quota_weekday_min": daily_limit,
+        "daily_quota_weekend_min": daily_limit,
+    }
+    return _serialize_child_view_payload(
+        child=child,
+        total_minutes=total_sec // 60,
+        used_seconds=total_sec,
+        remaining_seconds=max(0, daily_limit * 60 - total_sec),
+        bonus_remaining_seconds=0,
+        blocked_count=blocked_count,
+        is_online=bool(is_fresh and agent_status in ("online", "running", "paused")),
+        is_paused=bool(is_fresh and agent_status == "paused"),
+        events=events,
+        logs=logs_view,
+        stats=stats_data or {
+            "daily_series": [],
+            "weekly_series": [],
+            "top_apps": [],
+            "top_domains": [],
+            "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+        },
+    )
 
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):
@@ -841,13 +1098,123 @@ def child_view(request: Request):
         {
             "user": user,
             "child": data["child"],
+            "active_quota": get_active_quota(data["child"]),
             "total_minutes": data["total_minutes"],
             "used_seconds": data["used_seconds"],
             "remaining_seconds": data["remaining_seconds"],
             "bonus_remaining_seconds": data["bonus_remaining_seconds"],
+            "blocked_count": data["blocked_count"],
             "is_online": data["is_online"],
             "is_paused": data["is_paused"],
             "events": data["events"],
             "logs": data["logs"],
+            "stats": data["stats"],
+        },
+    )
+
+
+@app.get("/child-view/{device_id}", response_class=HTMLResponse)
+def child_view_by_device(device_id: str, request: Request):
+    raw_events: list[dict[str, Any]] = []
+    raw_logs: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+    device_info: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_dev = client.get("/devices")
+            if r_dev.status_code == 200:
+                device_info = next((d for d in r_dev.json() if d.get("device_id") == device_id), None)
+            r_pol = client.get(f"/policy/{device_id}")
+            if r_pol.status_code == 200:
+                policy_data = r_pol.json()
+            r_ev = client.get("/events", params={"device_id": device_id, "limit": 200})
+            if r_ev.status_code == 200:
+                raw_events = r_ev.json()
+            r_st = client.get(f"/stats/{device_id}", params={"days": 7})
+            if r_st.status_code == 200:
+                stats_data = r_st.json()
+            r_log = client.get("/audit-logs", params={"limit": 50})
+            if r_log.status_code == 200:
+                child_target = f"child:{device_info.get('child_id')}" if device_info else ""
+                raw_logs = [x for x in r_log.json() if x.get("target") in (device_id, child_target)]
+        except httpx.HTTPError:
+            pass
+
+    if not device_info:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+
+    total_sec = max(0, int(device_info.get("uptime_sec") or 0))
+    daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
+
+    blocked_count = 0
+    events = []
+    for e in raw_events:
+        ev_type = (e.get("event_type") or "event").strip()
+        if "block" in ev_type:
+            blocked_count += 1
+        events.append(
+            {
+                "type": ev_type,
+                "subject": e.get("target") or "-",
+                "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
+            }
+        )
+
+    ACTION_LABELS = {
+        "update_policy": "Cập nhật quy tắc & hạn mức",
+        "ws_cmd_lock_now": "Khóa máy từ xa",
+        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
+        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
+        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
+        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
+        "request_approved": "Duyệt yêu cầu của bé",
+        "request_rejected": "Từ chối yêu cầu của bé",
+        "delete_child_data": "Xóa lịch sử hoạt động",
+    }
+
+    logs_view = []
+    for item in raw_logs:
+        detail = item.get("detail") or {}
+        action = item.get("action") or "update"
+        logs_view.append(
+            {
+                "created_at": parse_dt(item.get("created_at")),
+                "actor": item.get("actor") or "parent1",
+                "ip_address": detail.get("ip") or "-",
+                "field_changed": ACTION_LABELS.get(action, action),
+                "old_value": detail.get("old_value") or "-",
+                "new_value": detail.get("new_value") or json.dumps(detail, ensure_ascii=False),
+            }
+        )
+
+    child = {
+        "id": device_info.get("child_id", 1),
+        "device_id": device_id,
+        "name": device_info.get("hostname") or "Thiết bị của em",
+        "daily_quota_weekday_min": daily_limit,
+        "daily_quota_weekend_min": daily_limit,
+    }
+    return render_page(
+        request,
+        "child_view.html",
+        {
+            "user": None,
+            "child": child,
+            "active_quota": daily_limit,
+            "total_minutes": total_sec // 60,
+            "used_seconds": total_sec,
+            "remaining_seconds": max(0, daily_limit * 60 - total_sec),
+            "blocked_count": blocked_count,
+            "events": events,
+            "logs": logs_view,
+            "stats": stats_data or {
+                "daily_series": [],
+                "weekly_series": [],
+                "top_apps": [],
+                "top_domains": [],
+                "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+            },
         },
     )
