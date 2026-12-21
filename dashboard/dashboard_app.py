@@ -903,6 +903,188 @@ def create_enroll_code_for_user(request: Request):
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
 
+def _serialize_child_view_payload(
+    *,
+    child: dict[str, Any],
+    total_minutes: int,
+    used_seconds: int,
+    remaining_seconds: int,
+    bonus_remaining_seconds: int,
+    blocked_count: int,
+    is_online: bool,
+    is_paused: bool,
+    events: list[dict[str, Any]],
+    logs: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> dict[str, Any]:
+    quota = get_active_quota(child)
+    return {
+        "child_name": child.get("name") or "Bé",
+        "device_id": child.get("device_id") or "",
+        "total_minutes": int(total_minutes),
+        "used_seconds": int(used_seconds),
+        "remaining_seconds": int(remaining_seconds),
+        "remaining_minutes": max(0, int(remaining_seconds) // 60),
+        "bonus_remaining_seconds": int(bonus_remaining_seconds),
+        "active_quota": int(quota),
+        "blocked_count": int(blocked_count),
+        "is_online": bool(is_online),
+        "is_paused": bool(is_paused),
+        "stats": stats,
+        "events": [
+            {
+                "type": ev.get("type") or "event",
+                "subject": ev.get("subject") or "-",
+                "duration_sec": int(ev.get("duration_sec") or 0),
+                "ts": ev["ts"].isoformat() if hasattr(ev.get("ts"), "isoformat") else ev.get("ts"),
+            }
+            for ev in events
+        ],
+        "logs": [
+            {
+                "created_at": (
+                    log["created_at"].isoformat()
+                    if hasattr(log.get("created_at"), "isoformat")
+                    else str(log.get("created_at") or "")
+                ),
+                "actor": log.get("actor") or "",
+                "field_changed": log.get("field_changed") or "",
+                "new_value": log.get("new_value") or "",
+            }
+            for log in logs
+        ],
+    }
+
+
+@app.get("/api/child-view")
+def api_child_view(request: Request, device_id: str | None = None):
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    data = fetch_dashboard_data(user["email"], requested_device_id=device_id)
+    return _serialize_child_view_payload(
+        child=data["child"],
+        total_minutes=data["total_minutes"],
+        used_seconds=data["used_seconds"],
+        remaining_seconds=data["remaining_seconds"],
+        bonus_remaining_seconds=data["bonus_remaining_seconds"],
+        blocked_count=data["blocked_count"],
+        is_online=data["is_online"],
+        is_paused=data["is_paused"],
+        events=data["events"],
+        logs=data["logs"],
+        stats=data["stats"],
+    )
+
+
+@app.get("/api/child-view/{device_id}")
+def api_child_view_by_device(device_id: str):
+    raw_events: list[dict[str, Any]] = []
+    raw_logs: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+    device_info: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
+
+    with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            r_dev = client.get("/devices")
+            if r_dev.status_code == 200:
+                device_info = next((d for d in r_dev.json() if d.get("device_id") == device_id), None)
+            r_pol = client.get(f"/policy/{device_id}")
+            if r_pol.status_code == 200:
+                policy_data = r_pol.json()
+            r_ev = client.get("/events", params={"device_id": device_id, "limit": 200})
+            if r_ev.status_code == 200:
+                raw_events = r_ev.json()
+            r_st = client.get(f"/stats/{device_id}", params={"days": 7})
+            if r_st.status_code == 200:
+                stats_data = r_st.json()
+            r_log = client.get("/audit-logs", params={"limit": 50})
+            if r_log.status_code == 200:
+                child_target = f"child:{device_info.get('child_id')}" if device_info else ""
+                raw_logs = [x for x in r_log.json() if x.get("target") in (device_id, child_target)]
+        except httpx.HTTPError:
+            pass
+
+    if not device_info:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+
+    total_sec = max(0, int(device_info.get("uptime_sec") or 0))
+    daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
+
+    blocked_count = 0
+    events = []
+    for e in raw_events:
+        ev_type = (e.get("event_type") or "event").strip()
+        if "block" in ev_type:
+            blocked_count += 1
+        events.append(
+            {
+                "ts": parse_dt(e.get("occurred_at") or e.get("ts")),
+                "type": ev_type,
+                "subject": e.get("target") or "-",
+                "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
+            }
+        )
+
+    ACTION_LABELS = {
+        "update_policy": "Cập nhật quy tắc & hạn mức",
+        "ws_cmd_lock_now": "Khóa máy từ xa",
+        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
+        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
+        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
+        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
+        "request_approved": "Duyệt yêu cầu của bé",
+        "request_rejected": "Từ chối yêu cầu của bé",
+        "delete_child_data": "Xóa lịch sử hoạt động",
+    }
+
+    logs_view = []
+    for item in raw_logs:
+        detail = item.get("detail") or {}
+        action = item.get("action") or "update"
+        logs_view.append(
+            {
+                "created_at": parse_dt(item.get("created_at")),
+                "actor": item.get("actor") or "parent1",
+                "field_changed": ACTION_LABELS.get(action, action),
+                "new_value": detail.get("new_value") or json.dumps(detail, ensure_ascii=False),
+            }
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    last_seen_dt = parse_dt(device_info.get("last_seen")) if device_info.get("last_seen") else None
+    if last_seen_dt and last_seen_dt.tzinfo is None:
+        last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 15)
+    agent_status = device_info.get("agent_status") or ""
+
+    child = {
+        "id": device_info.get("child_id", 1),
+        "device_id": device_id,
+        "name": device_info.get("hostname") or "Thiết bị của em",
+        "daily_quota_weekday_min": daily_limit,
+        "daily_quota_weekend_min": daily_limit,
+    }
+    return _serialize_child_view_payload(
+        child=child,
+        total_minutes=total_sec // 60,
+        used_seconds=total_sec,
+        remaining_seconds=max(0, daily_limit * 60 - total_sec),
+        bonus_remaining_seconds=0,
+        blocked_count=blocked_count,
+        is_online=bool(is_fresh and agent_status in ("online", "running", "paused")),
+        is_paused=bool(is_fresh and agent_status == "paused"),
+        events=events,
+        logs=logs_view,
+        stats=stats_data or {
+            "daily_series": [],
+            "weekly_series": [],
+            "top_apps": [],
+            "top_domains": [],
+            "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+        },
+    )
 
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):
