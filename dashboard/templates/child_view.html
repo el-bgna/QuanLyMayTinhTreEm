@@ -1,68 +1,286 @@
 {% extends "base.html" %}
-{% block title %}Hôm nay em đã dùng gì{% endblock %}
+
+{% block title %}Hôm nay em đã dùng gì?{% endblock %}
+
 {% block content %}
-<div class="card">
-  <h2>Hôm nay em đã dùng gì?</h2>
-  <p>Ứng dụng này giúp ba mẹ và <strong>{{ child.name }}</strong> cùng sắp xếp thời gian học và chơi hợp lý — không phải phần mềm theo dõi lén.</p>
-  <p><strong>Tổng thời gian đã ghi nhận:</strong> {{ total_minutes }} phút | <strong>Hạn mức ngày thường:</strong> {{ child.daily_quota_weekday_min }} phút</p>
-</div>
+{% set quota = (active_quota if active_quota is defined and active_quota > 0 else (child.daily_quota_weekday_min if child.daily_quota_weekday_min > 0 else 120)) %}
+{% set raw_pct = (total_minutes * 100 // quota) %}
+{% set pct = (100 if raw_pct > 100 else raw_pct) %}
+{% set rem_min = (remaining_seconds // 60) if remaining_seconds is defined else (quota - total_minutes if quota > total_minutes else 0) %}
+{% set blocked_total = (stats.blocked_summary.total if stats and stats.blocked_summary else (blocked_count if blocked_count is defined else 0)) %}
 
-<div class="card">
-  <h3>Các mục đã ghi nhận hôm nay</h3>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Hoạt động</th>
-          <th>Tên ứng dụng / trang</th>
-          <th>Thời gian (phút)</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for ev in events %}
-        <tr>
-          <td>{{ ev.type }}</td>
-          <td>{{ ev.subject }}</td>
-          <td>{{ ev.duration_sec // 60 }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="3" class="hint-text">Hôm nay chưa có mục nào được ghi nhận.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
+<!-- Khối chào mừng & Hình minh họa nhân vật đồng hành -->
+<div class="card" style="background: linear-gradient(135deg, #e0f2fe 0%, #f0fdf4 100%); border: 1px solid #bae6fd;">
+  <div style="display:flex; align-items:center; gap:18px; flex-wrap:wrap;">
+    <!-- Hình minh họa SVG: Bạn máy tính thân thiện -->
+    <div style="flex:0 0 auto; background:#ffffff; border-radius:20px; padding:12px; box-shadow:0 4px 10px rgba(2,132,199,0.12);">
+      <svg width="84" height="84" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="12" y="16" width="76" height="54" rx="12" fill="#38BDF8" stroke="#0284C7" stroke-width="4"/>
+        <rect x="20" y="24" width="60" height="38" rx="6" fill="#F0F9FF"/>
+        <circle cx="38" cy="40" r="4" fill="#0F172A"/>
+        <circle cx="62" cy="40" r="4" fill="#0F172A"/>
+        <path d="M40 50C43 55 57 55 60 50" stroke="#0284C7" stroke-width="3.5" stroke-linecap="round"/>
+        <path d="M36 78H64" stroke="#0284C7" stroke-width="5" stroke-linecap="round"/>
+        <path d="M50 70V78" stroke="#0284C7" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="82" cy="20" r="9" fill="#FACC15"/>
+      </svg>
+    </div>
+
+    <div style="flex:1 1 260px;">
+      <h2 style="margin:0 0 6px 0; color:#0f172a;">Chào {{ child.name }}! Hôm nay em đã dùng gì?</h2>
+      <p style="margin:0; color:#334155; font-size:15px;">
+        Góc minh bạch giúp em và ba mẹ cùng xem lại thời gian học tập, giải trí hôm nay một cách rõ ràng và công bằng.
+      </p>
+    </div>
+  </div>
+
+  <!-- 3 thẻ số liệu trực quan kèm biểu tượng minh họa -->
+  <div style="display:flex; gap:14px; flex-wrap:wrap; margin:18px 0 14px 0;">
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #0284c7;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="9" fill="#E0F2FE" stroke="#0284C7" stroke-width="2"/>
+          <path d="M12 7V12L15 14" stroke="#0284C7" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <div class="stat-label">Thời gian em đã dùng</div>
+          <div class="stat-num" style="color:#0369a1;">{{ total_minutes }} phút</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #16a34a;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="6" width="16" height="12" rx="3" fill="#DCFCE7" stroke="#16A34A" stroke-width="2"/>
+          <path d="M21 10V14" stroke="#16A34A" stroke-width="2" stroke-linecap="round"/>
+          <rect x="6" y="9" width="8" height="6" rx="1" fill="#22C55E"/>
+        </svg>
+        <div>
+          <div class="stat-label">Thời gian còn lại hôm nay</div>
+          <div class="stat-num" style="color:#15803d;">{{ rem_min }} / {{ quota }} phút</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1 1 180px; margin:0; padding:14px; background:#ffffff; border-left:5px solid #f59e0b;">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3L4 7V12C4 16.97 7.41 21.62 12 22.8C16.59 21.62 20 16.97 20 12V7L12 3Z" fill="#FEF3C7" stroke="#D97706" stroke-width="2"/>
+          <path d="M12 8V13M12 16H12.01" stroke="#D97706" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <div class="stat-label">Lá chắn bảo vệ đã chặn</div>
+          <div class="stat-num" style="color:#b45309;">{{ blocked_total }} lần</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Thanh pin năng lượng thời gian -->
+  <div style="background:#ffffff; padding:12px 14px; border-radius:12px; border:1px solid #cbd5e1;">
+    <div style="display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:6px; color:#334155;">
+      <span>Mức sử dụng trong ngày ({{ pct }}%)</span>
+      <span>
+        {% if pct >= 100 %}⏰ Em đã dùng hết giờ hôm nay rồi, hãy nghỉ ngơi nhé!
+        {% elif pct >= 80 %}⚡ Sắp hết giờ rồi, em nhớ lưu bài học nhé!
+        {% else %}🌟 Em vẫn còn nhiều thời gian, nhớ giữ khoảng cách với màn hình nhé!{% endif %}
+      </span>
+    </div>
+    <div style="background:#e2e8f0; border-radius:999px; height:16px; overflow:hidden;">
+      <div
+        id="child-usage-bar"
+        data-pct="{{ pct }}"
+        style="width:0%; height:100%; background:#22c55e; transition: width 0.4s;"
+      ></div>
+    </div>
+    <script>
+      (function () {
+        var bar = document.getElementById("child-usage-bar");
+        if (!bar) return;
+        var p = Math.max(0, Math.min(100, Number(bar.getAttribute("data-pct") || 0)));
+        bar.style.width = p + "%";
+        bar.style.background = p >= 90 ? "#ef4444" : (p >= 75 ? "#f59e0b" : "#22c55e");
+      })();
+    </script>
   </div>
 </div>
 
-<div class="card">
-  <h3>Nhật ký kiểm toán minh bạch (Nguyên tắc NT5)</h3>
-  <p class="hint-text">Mọi thay đổi của ba mẹ về thời gian, quy tắc hoặc dữ liệu đều được ghi lại công khai (ai thực hiện, lúc nào, từ địa chỉ IP nào, giá trị cũ và mới) để em cùng theo dõi.</p>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Lúc nào</th>
-          <th>Ai thực hiện</th>
-          <th>Địa chỉ IP</th>
-          <th>Nội dung thay đổi</th>
-          <th>Giá trị cũ</th>
-          <th>Giá trị mới</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for log in logs %}
-        <tr>
-          <td>{{ log.created_at.strftime("%d/%m/%Y %H:%M:%S") }}</td>
-          <td><strong>{{ log.actor }}</strong></td>
-          <td><code>{{ log.ip_address }}</code></td>
-          <td>{{ log.field_changed }}</td>
-          <td>{{ log.old_value }}</td>
-          <td><strong>{{ log.new_value }}</strong></td>
-        </tr>
-        {% else %}
-        <tr><td colspan="6" class="hint-text">Chưa có thay đổi nào được ghi nhận.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
+<!-- Khối 2: Cùng dữ liệu Top ứng dụng & Top trang web hiển thị bằng ngôn ngữ đơn giản + hình minh họa -->
+<div class="grid">
+  <div class="card">
+    <h3 style="display:flex; align-items:center; gap:8px;">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <rect x="3" y="3" width="8" height="8" rx="2" fill="#38BDF8"/>
+        <rect x="13" y="3" width="8" height="8" rx="2" fill="#818CF8"/>
+        <rect x="3" y="13" width="8" height="8" rx="2" fill="#34D399"/>
+        <rect x="13" y="13" width="8" height="8" rx="2" fill="#FBBF24"/>
+      </svg>
+      Các ứng dụng em đã mở hôm nay
+    </h3>
+    <p class="hint-text">Danh sách các phần mềm em đã dùng trên máy tính:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Minh họa</th>
+            <th>Tên ứng dụng</th>
+            <th>Thời gian dùng</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% set apps = stats.top_apps if stats and stats.top_apps else [] %}
+          {% for a in apps %}
+          <tr>
+            <td style="width:90px;">
+              <span style="display:inline-flex; align-items:center; gap:6px; background:#e0f2fe; color:#0369a1; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">
+                💻 Ứng dụng
+              </span>
+            </td>
+            <td><strong>{{ a.name }}</strong></td>
+            <td>
+              {% set mins = (a.duration_sec // 60) %}
+              {% if mins > 0 %}Khoảng {{ mins }} phút{% else %}Dưới 1 phút{% endif %}
+              {% if a.blocked_count and a.blocked_count > 0 %}
+                <span style="color:#d97706; font-size:12px;">(đã tạm khóa {{ a.blocked_count }} lần)</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Hôm nay em chưa mở ứng dụng nào được ghi nhận.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   </div>
+
+  <div class="card">
+    <h3 style="display:flex; align-items:center; gap:8px;">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <circle cx="12" cy="12" r="9" fill="#DCFCE7" stroke="#16A34A" stroke-width="2"/>
+        <path d="M3 12H21M12 3C14.5 5.5 15.5 8.5 15.5 12C15.5 15.5 14.5 18.5 12 21C9.5 18.5 8.5 15.5 8.5 12C8.5 8.5 9.5 5.5 12 3Z" stroke="#16A34A" stroke-width="1.8"/>
+      </svg>
+      Các trang web em đã ghé thăm
+    </h3>
+    <p class="hint-text">Tên các trang web chính mà trình duyệt đã truy cập:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Minh họa</th>
+            <th>Địa chỉ trang web</th>
+            <th>Trạng thái</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% set doms = stats.top_domains if stats and stats.top_domains else [] %}
+          {% for d in doms %}
+          <tr>
+            <td style="width:90px;">
+              {% if d.blocked_count and d.blocked_count > 0 %}
+              <span style="display:inline-flex; align-items:center; gap:6px; background:#fef3c7; color:#b45309; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">
+                🛡️ Tạm chặn
+              </span>
+              {% else %}
+              <span style="display:inline-flex; align-items:center; gap:6px; background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">
+                🌐 Trang web
+              </span>
+              {% endif %}
+            </td>
+            <td><strong>{{ d.domain }}</strong></td>
+            <td>
+              {% if d.blocked_count and d.blocked_count > 0 %}
+                Trang này đang tạm khóa theo quy định của ba mẹ ({{ d.blocked_count }} lần)
+              {% else %}
+                Đã truy cập bình thường ({{ d.query_count }} lượt)
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Khối 3: Các mục bị chặn & Điều chỉnh từ ba mẹ giải thích bằng ngôn ngữ dễ hiểu -->
+<div class="grid">
+  <div class="card">
+    <h3>🛡️ Các lần lá chắn bảo vệ hoạt động</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Minh họa</th>
+            <th>Nội dung</th>
+            <th>Giải thích cho em</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% set blocked_evs = [] %}
+          {% for ev in events %}
+            {% if "block" in ev.type or ev.type == "daily_limit_reached" %}
+              {% set _ = blocked_evs.append(ev) %}
+            {% endif %}
+          {% endfor %}
+          {% for ev in blocked_evs %}
+          <tr>
+            <td>
+              <span style="background:#fee2e2; color:#b91c1c; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600;">
+                ⛔ Đã chặn
+              </span>
+            </td>
+            <td><strong>{{ ev.subject }}</strong></td>
+            <td>
+              {% if "domain" in ev.type %}Trang web này nằm trong danh sách tạm khóa của ba mẹ.
+              {% elif "app" in ev.type %}Ứng dụng này đang tạm khóa để em tập trung học tập.
+              {% else %}Đã hết thời gian sử dụng máy tính trong ngày.{% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="3" class="hint-text">Tuyệt vời! Hôm nay em không mở trang web hay ứng dụng bị chặn nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>💬 Thay đổi từ ba mẹ hôm nay</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Lúc</th>
+            <th>Ba mẹ đã làm gì?</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for log in logs %}
+          <tr>
+            <td style="width:95px;">{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+            <td>
+              <strong>{{ log.field_changed }}</strong>
+              <div class="hint-text" style="font-size:12px;">Chi tiết: {{ log.new_value }}</div>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="2" class="hint-text">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Khối 4: Cam kết quyền riêng tư cho trẻ -->
+<div class="card" style="background:#f8fafc; border:1px dashed #94a3b8;">
+  <h3 style="margin-top:0;">🔒 Quyền riêng tư của em luôn được tôn trọng</h3>
+  <p style="margin-bottom:0; color:#334155;">
+    Ứng dụng chỉ thống kê <strong>tên ứng dụng</strong>, <strong>tên trang web chính</strong> và <strong>tổng thời gian dùng máy</strong>.
+    Ba mẹ và hệ thống <strong>KHÔNG</strong> đọc tin nhắn riêng, <strong>KHÔNG</strong> lưu mật khẩu, và <strong>KHÔNG</strong> chụp lén màn hình của em.
+  </p>
 </div>
 {% endblock %}

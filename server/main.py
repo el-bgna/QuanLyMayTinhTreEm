@@ -1059,7 +1059,6 @@ async def decide_access_request(
                 old_val_str = f"Hạn mức {old_lim} phút (Chờ duyệt +{payload.extra_minutes}m)"
                 new_val_str = f"Duyệt +{payload.extra_minutes}m -> Hạn mức {policy.daily_limit_minutes} phút"
 
-                policy.daily_limit_minutes = max(0, int(policy.daily_limit_minutes) + int(payload.extra_minutes))
                 device = db.query(models.Device).filter(models.Device.id == req.device_id).first()
                 if device:
                     device.bonus_until = None
@@ -1158,4 +1157,124 @@ def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depe
         "email": parent.email,
         "child_id": child.id,
         "child_name": child.name,
+    }
+
+@app.get("/stats/{device_id}")
+def get_device_stats(device_id: str, days: int = 7, db: Session = Depends(get_db)):
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    days = max(1, min(int(days), 30))
+    now = utcnow()
+    since_28d = now - timedelta(days=28)
+    rows = (
+        db.query(models.EventLog)
+        .filter(
+            models.EventLog.device_id == device_id,
+            models.EventLog.occurred_at >= since_28d,
+        )
+        .order_by(models.EventLog.occurred_at.asc())
+        .all()
+    )
+
+    daily_map: dict[str, int] = {}
+    daily_keys: list[str] = []
+    for i in range(days - 1, -1, -1):
+        d_str = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        daily_keys.append(d_str)
+        daily_map[d_str] = 0
+
+    weekly_labels = ["3 tuần trước", "2 tuần trước", "Tuần trước", "Tuần này"]
+    weekly_sec = [0, 0, 0, 0]
+
+    since_days = now - timedelta(days=days)
+    hostname_lower = (device.hostname or "").strip().lower()
+    app_stats: dict[str, dict] = {}
+    domain_stats: dict[str, dict] = {}
+    blocked_apps_cnt = 0
+    blocked_domains_cnt = 0
+
+    for ev in rows:
+        occ = ev.occurred_at
+        if occ is None:
+            continue
+        if occ.tzinfo is None:
+            occ = occ.replace(tzinfo=timezone.utc)
+
+        detail = json.loads(ev.detail_json or "{}")
+        dur = max(0, int(detail.get("duration_sec", 0) or 0))
+        ev_type = (ev.event_type or "").strip()
+        target = (ev.target or "").strip()
+
+        if dur > 0:
+            day_key = occ.strftime("%Y-%m-%d")
+            if day_key in daily_map:
+                daily_map[day_key] += dur
+
+            age_days = max(0, (now.date() - occ.date()).days)
+            week_idx = 3 - min(3, age_days // 7)
+            weekly_sec[week_idx] += dur
+
+        if occ < since_days:
+            continue
+
+        if ev_type in {"app_start", "app_stop", "blocked_app"} and target:
+            target_lower = target.lower()
+            # Bỏ qua sự kiện tổng thời gian máy (trùng hostname hoặc không phải tiến trình .exe)
+            if target_lower == hostname_lower or not target_lower.endswith(".exe"):
+                continue
+
+            entry = app_stats.setdefault(target_lower, {"name": target_lower, "duration_sec": 0, "blocked_count": 0})
+            entry["duration_sec"] += dur
+            if ev_type == "blocked_app":
+                entry["blocked_count"] += 1
+                blocked_apps_cnt += 1
+
+        elif ev_type in {"domain_query", "blocked_domain"} and target:
+            entry = domain_stats.setdefault(target, {"domain": target, "query_count": 0, "blocked_count": 0})
+            entry["query_count"] += 1
+            if ev_type == "blocked_domain":
+                entry["blocked_count"] += 1
+                blocked_domains_cnt += 1
+
+    today_key = now.strftime("%Y-%m-%d")
+    uptime_now = max(0, int(device.uptime_sec or 0))
+    if today_key in daily_map and daily_map[today_key] == 0 and uptime_now > 0:
+        daily_map[today_key] = uptime_now
+        weekly_sec[3] += uptime_now
+
+    daily_series = [
+        {"date": k, "label": f"{k[8:10]}/{k[5:7]}", "minutes": round(daily_map[k] / 60, 1)}
+        for k in daily_keys
+    ]
+    weekly_series = [
+        {"label": weekly_labels[i], "minutes": round(weekly_sec[i] / 60, 1)}
+        for i in range(4)
+    ]
+
+    top_apps = sorted(
+        app_stats.values(),
+        key=lambda x: (x["duration_sec"], x["blocked_count"]),
+        reverse=True,
+    )[:10]
+
+    top_domains = sorted(
+        domain_stats.values(),
+        key=lambda x: (x["query_count"], x["blocked_count"]),
+        reverse=True,
+    )[:10]
+
+    return {
+        "device_id": device_id,
+        "days": days,
+        "daily_series": daily_series,
+        "weekly_series": weekly_series,
+        "top_apps": top_apps,
+        "top_domains": top_domains,
+        "blocked_summary": {
+            "total": blocked_apps_cnt + blocked_domains_cnt,
+            "apps": blocked_apps_cnt,
+            "domains": blocked_domains_cnt,
+        },
     }

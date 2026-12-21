@@ -205,6 +205,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     raw_requests: list[dict[str, Any]] = []
     raw_logs: list[dict[str, Any]] = []
     policy_data: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
 
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
         try:
@@ -223,16 +224,32 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         device_ids = [d["device_id"] for d in devices if d.get("device_id")]
         selected_id = requested_device_id or SELECTED_DEVICE.get(user_email)
 
-        # Nếu URL có truyền ?device_id=... thì ưu tiên; nếu không thì tự chọn thiết bị mới nhất (devices[0])
+        # Kiểm tra xem thiết bị đang chọn có còn Online (gửi heartbeat trong 15s gần đây) không
+        now_check = datetime.now(timezone.utc)
+        selected_dev_obj = next((d for d in devices if d.get("device_id") == selected_id), None)
+        selected_is_online = False
+        if selected_dev_obj and selected_dev_obj.get("last_seen"):
+            ls = parse_dt(selected_dev_obj["last_seen"])
+            if ls.tzinfo is None:
+                ls = ls.replace(tzinfo=timezone.utc)
+            selected_is_online = (now_check - ls).total_seconds() <= 15
+
         if requested_device_id and requested_device_id in device_ids:
             active_device_id = requested_device_id
-        elif selected_id and selected_id in device_ids:
+        elif selected_id in device_ids and selected_is_online:
             active_device_id = selected_id
         else:
+            # Tự động chuyển sang thiết bị mới nhất đang Online (devices[0])
             active_device_id = device_ids[0] if device_ids else None
 
         if active_device_id:
             SELECTED_DEVICE[user_email] = active_device_id
+            try:
+                r_st = client.get(f"/stats/{active_device_id}", params={"days": 7})
+                if r_st.status_code == 200:
+                    stats_data = r_st.json()
+            except httpx.HTTPError:
+                stats_data = None
         else:
             SELECTED_DEVICE.pop(user_email, None)
 
@@ -266,7 +283,6 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
                 allowed_targets = {f"child:{user_info.get('child_id')}"}
                 if active_device_id:
                     allowed_targets.add(active_device_id)
-                # Chỉ lọc đúng log của tài khoản/thiết bị hiện tại (không lộ log tài khoản khác khi chưa có device)
                 raw_logs = [
                     x for x in all_logs
                     if x.get("target") in allowed_targets or x.get("actor") == user_email
@@ -364,7 +380,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     )
     if last_seen_dt is not None and last_seen_dt.tzinfo is None:
         last_seen_dt = last_seen_dt.replace(tzinfo=timezone.utc)
-    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 8)
+    is_fresh = bool(last_seen_dt and (now_utc - last_seen_dt).total_seconds() <= 15)
     agent_status = active_device.get("agent_status") if active_device else ""
     is_paused = bool(active_device and is_fresh and agent_status == "paused")
     is_online = bool(
@@ -482,8 +498,14 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "events": events,
         "requests": requests_view,
         "logs": logs_view,
+        "stats": stats_data or {
+            "daily_series": [],
+            "weekly_series": [],
+            "top_apps": [],
+            "top_domains": [],
+            "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+        },
     }
-
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -680,6 +702,7 @@ def live_feeds(request: Request):
             }
             for log in data["logs"]
         ],
+        "stats": data["stats"],
     }
 
 
@@ -893,16 +916,20 @@ def child_view(request: Request):
         {
             "user": user,
             "child": data["child"],
+            "active_quota": get_active_quota(data["child"]),
             "total_minutes": data["total_minutes"],
             "used_seconds": data["used_seconds"],
             "remaining_seconds": data["remaining_seconds"],
             "bonus_remaining_seconds": data["bonus_remaining_seconds"],
+            "blocked_count": data["blocked_count"],
             "is_online": data["is_online"],
             "is_paused": data["is_paused"],
             "events": data["events"],
             "logs": data["logs"],
+            "stats": data["stats"],
         },
     )
+
 
 @app.get("/child-view/{device_id}", response_class=HTMLResponse)
 def child_view_by_device(device_id: str, request: Request):
@@ -910,6 +937,7 @@ def child_view_by_device(device_id: str, request: Request):
     raw_logs: list[dict[str, Any]] = []
     policy_data: dict[str, Any] | None = None
     device_info: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
 
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
         try:
@@ -919,9 +947,12 @@ def child_view_by_device(device_id: str, request: Request):
             r_pol = client.get(f"/policy/{device_id}")
             if r_pol.status_code == 200:
                 policy_data = r_pol.json()
-            r_ev = client.get("/events", params={"device_id": device_id, "limit": 100})
+            r_ev = client.get("/events", params={"device_id": device_id, "limit": 200})
             if r_ev.status_code == 200:
                 raw_events = r_ev.json()
+            r_st = client.get(f"/stats/{device_id}", params={"days": 7})
+            if r_st.status_code == 200:
+                stats_data = r_st.json()
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
                 child_target = f"child:{device_info.get('child_id')}" if device_info else ""
@@ -934,23 +965,43 @@ def child_view_by_device(device_id: str, request: Request):
 
     total_sec = max(0, int(device_info.get("uptime_sec") or 0))
     daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
-    events = [
-        {
-            "type": e.get("event_type") or "event",
-            "subject": e.get("target") or "-",
-            "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
-        }
-        for e in raw_events
-    ]
+
+    blocked_count = 0
+    events = []
+    for e in raw_events:
+        ev_type = (e.get("event_type") or "event").strip()
+        if "block" in ev_type:
+            blocked_count += 1
+        events.append(
+            {
+                "type": ev_type,
+                "subject": e.get("target") or "-",
+                "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
+            }
+        )
+
+    ACTION_LABELS = {
+        "update_policy": "Cập nhật quy tắc & hạn mức",
+        "ws_cmd_lock_now": "Khóa máy từ xa",
+        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
+        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
+        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
+        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
+        "request_approved": "Duyệt yêu cầu của bé",
+        "request_rejected": "Từ chối yêu cầu của bé",
+        "delete_child_data": "Xóa lịch sử hoạt động",
+    }
+
     logs_view = []
     for item in raw_logs:
         detail = item.get("detail") or {}
+        action = item.get("action") or "update"
         logs_view.append(
             {
                 "created_at": parse_dt(item.get("created_at")),
                 "actor": item.get("actor") or "parent1",
                 "ip_address": detail.get("ip") or "-",
-                "field_changed": item.get("action") or "update",
+                "field_changed": ACTION_LABELS.get(action, action),
                 "old_value": detail.get("old_value") or "-",
                 "new_value": detail.get("new_value") or json.dumps(detail, ensure_ascii=False),
             }
@@ -969,10 +1020,19 @@ def child_view_by_device(device_id: str, request: Request):
         {
             "user": None,
             "child": child,
+            "active_quota": daily_limit,
             "total_minutes": total_sec // 60,
             "used_seconds": total_sec,
             "remaining_seconds": max(0, daily_limit * 60 - total_sec),
+            "blocked_count": blocked_count,
             "events": events,
             "logs": logs_view,
+            "stats": stats_data or {
+                "daily_series": [],
+                "weekly_series": [],
+                "top_apps": [],
+                "top_domains": [],
+                "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
+            },
         },
     )

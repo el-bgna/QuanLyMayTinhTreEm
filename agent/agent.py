@@ -349,14 +349,22 @@ def apply_hosts_block(blocked_domains: list[str]) -> bool:
         if domains:
             cleaned.append(HOSTS_MARKER_START)
             for domain in domains:
-                cleaned.append(f"127.0.0.1 {domain}")
-                cleaned.append(f"127.0.0.1 www.{domain}")
+                hosts_to_block = [domain, f"www.{domain}"]
+                if domain == "youtube.com":
+                    hosts_to_block.extend(["m.youtube.com", "youtu.be", "youtubei.googleapis.com"])
+                elif domain == "facebook.com":
+                    hosts_to_block.extend(["m.facebook.com", "web.facebook.com", "fb.com"])
+
+                for h in hosts_to_block:
+                    cleaned.append(f"127.0.0.1 {h}")
+                    cleaned.append(f"::1 {h}")
             cleaned.append(HOSTS_MARKER_END)
 
         new_content = "\n".join(cleaned) + "\n"
         HOSTS_PATH.write_text(new_content, encoding="utf-8")
         _sync_firewall_block(domains)
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True)
+        print(f"[agent] Da cap nhat file hosts & firewall cho {len(domains)} ten mien: {domains}")
         return True
     except PermissionError:
         print("[agent] Canh bao: Can chay terminal voi quyen Administrator de sua file hosts/firewall.")
@@ -364,7 +372,6 @@ def apply_hosts_block(blocked_domains: list[str]) -> bool:
     except Exception as exc:
         print(f"[agent] Loi cap nhat chan ten mien: {exc}")
         return False
-
 
 def show_transparent_block_popup(title: str, message: str) -> None:
     if os.name != "nt":
@@ -642,6 +649,33 @@ def start_local_tray_bridge(
     server = ThreadingLocalHTTPServer(("127.0.0.1", 8765), LocalHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
+def get_foreground_app_name() -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid.value}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        for row in proc.stdout.splitlines():
+            parts = [p.strip('"') for p in row.split('","')]
+            if parts and parts[0].lower().endswith(".exe"):
+                exe = parts[0].lower()
+                # Bỏ qua tiến trình hệ thống nền không phải ứng dụng người dùng
+                if exe not in {"shellexperiencehost.exe", "searchhost.exe", "lockapp.exe"}:
+                    return exe
+    except Exception:
+        pass
+    return ""
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
@@ -771,6 +805,7 @@ def main() -> None:
         init_pol.get("blocked_domains", []),
         bool(init_pol.get("safesearch_enabled", True)),
     )
+    apply_hosts_block(init_pol.get("blocked_domains", []))
     dns_proxy.start()
 
     def enqueue_event(event_type: str, target: str, duration_sec: int = 0, detail: dict | None = None) -> None:
@@ -1105,10 +1140,12 @@ def main() -> None:
                         print(f"[agent] Chua gui duoc danh sach ung dung SHA-256: {exc}")
 
             if server_online and elapsed > 0 and not is_idle and not clock_shifted_back:
+                fg_app = get_foreground_app_name()
+                target_name = fg_app if fg_app else (socket.gethostname() or "win11-client")
                 new_events.append({
                     "idempotency_key": f"usage-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
                     "event_type": "active_session",
-                    "target": socket.gethostname() or "win11-client",
+                    "target": target_name,
                     "occurred_at": utcnow_iso(),
                     "detail": {"duration_sec": elapsed},
                 })
