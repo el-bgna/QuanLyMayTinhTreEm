@@ -903,6 +903,7 @@ def create_enroll_code_for_user(request: Request):
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
 
+
 def _serialize_child_view_payload(
     *,
     child: dict[str, Any],
@@ -919,7 +920,7 @@ def _serialize_child_view_payload(
 ) -> dict[str, Any]:
     quota = get_active_quota(child)
     return {
-        "child_name": child.get("name") or "Bé",
+        "child_name": child.get("name") or "B\u00e9",
         "device_id": child.get("device_id") or "",
         "total_minutes": int(total_minutes),
         "used_seconds": int(used_seconds),
@@ -1007,7 +1008,7 @@ def api_child_view_by_device(device_id: str):
             pass
 
     if not device_info:
-        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+        raise HTTPException(status_code=404, detail="Kh\u00f4ng t\u00ecm th\u1ea5y thi\u1ebft b\u1ecb")
 
     total_sec = max(0, int(device_info.get("uptime_sec") or 0))
     daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
@@ -1028,15 +1029,15 @@ def api_child_view_by_device(device_id: str):
         )
 
     ACTION_LABELS = {
-        "update_policy": "Cập nhật quy tắc & hạn mức",
-        "ws_cmd_lock_now": "Khóa máy từ xa",
-        "ws_cmd_unlock_now": "Mở khóa & thêm giờ",
-        "ws_cmd_add_15m": "Thêm thời gian sử dụng",
-        "ws_cmd_sync_policy": "Đồng bộ quy tắc",
-        "ws_cmd_wipe": "Xóa dữ liệu thiết bị từ xa",
-        "request_approved": "Duyệt yêu cầu của bé",
-        "request_rejected": "Từ chối yêu cầu của bé",
-        "delete_child_data": "Xóa lịch sử hoạt động",
+        "update_policy": "C\u1eadp nh\u1eadt quy t\u1eafc & h\u1ea1n m\u1ee9c",
+        "ws_cmd_lock_now": "Kh\u00f3a m\u00e1y t\u1eeb xa",
+        "ws_cmd_unlock_now": "M\u1edf kh\u00f3a & th\u00eam gi\u1edd",
+        "ws_cmd_add_15m": "Th\u00eam th\u1eddi gian s\u1eed d\u1ee5ng",
+        "ws_cmd_sync_policy": "\u0110\u1ed3ng b\u1ed9 quy t\u1eafc",
+        "ws_cmd_wipe": "X\u00f3a d\u1eef li\u1ec7u thi\u1ebft b\u1ecb t\u1eeb xa",
+        "request_approved": "Duy\u1ec7t y\u00eau c\u1ea7u c\u1ee7a b\u00e9",
+        "request_rejected": "T\u1eeb ch\u1ed1i y\u00eau c\u1ea7u c\u1ee7a b\u00e9",
+        "delete_child_data": "X\u00f3a l\u1ecbch s\u1eed ho\u1ea1t \u0111\u1ed9ng",
     }
 
     logs_view = []
@@ -1062,7 +1063,7 @@ def api_child_view_by_device(device_id: str):
     child = {
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
-        "name": device_info.get("hostname") or "Thiết bị của em",
+        "name": device_info.get("hostname") or "Thi\u1ebft b\u1ecb c\u1ee7a em",
         "daily_quota_weekday_min": daily_limit,
         "daily_quota_weekend_min": daily_limit,
     }
@@ -1085,6 +1086,7 @@ def api_child_view_by_device(device_id: str):
             "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
         },
     )
+
 
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):

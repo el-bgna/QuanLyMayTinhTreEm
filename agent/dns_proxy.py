@@ -176,6 +176,8 @@ class LocalDNSProxy:
                 self.on_event("blocked_domain", qname)
             return
 
+        if self.on_event:
+            self.on_event("domain_query", qname)
         ss_target = self._get_safesearch_target(qname)
         if ss_target:
             if qtype == 1:  # A (IPv4)
@@ -199,6 +201,13 @@ class LocalDNSProxy:
                 if self.on_event:
                     self.on_event("domain_query", qname)
                 return
+
+        resp = self._forward_upstream(data)
+        if resp:
+            try:
+                self._sock.sendto(resp, addr)
+            except OSError:
+                pass
 
     def _serve(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

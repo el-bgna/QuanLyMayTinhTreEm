@@ -373,7 +373,6 @@ def apply_hosts_block(blocked_domains: list[str]) -> bool:
         print(f"[agent] Loi cap nhat chan ten mien: {exc}")
         return False
 
-
 def show_transparent_block_popup(title: str, message: str) -> None:
     if os.name != "nt":
         return
@@ -677,7 +676,6 @@ def start_local_tray_bridge(
     server = ThreadingLocalHTTPServer(("127.0.0.1", 8765), LocalHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-
 def get_foreground_app_name() -> str:
     if os.name != "nt":
         return ""
@@ -699,12 +697,12 @@ def get_foreground_app_name() -> str:
             parts = [p.strip('"') for p in row.split('","')]
             if parts and parts[0].lower().endswith(".exe"):
                 exe = parts[0].lower()
-                if exe not in {"shellexperiencehost.exe", "searchhost.exe", "lockapp.exe"}:
+                # Bỏ qua tiến trình hệ thống nền không phải ứng dụng người dùng
+                if exe not in {"shellexperiencehost.exe", "searchhost.exe", "lockapp.exe", "python.exe", "pythonw.exe", "windowsterminal.exe", "explorer.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "openconsole.exe"}:
                     return exe
     except Exception:
         pass
     return ""
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
@@ -795,8 +793,6 @@ def main() -> None:
         "is_paused": False,
         "recent_usage": [],
         "pending_notifications": [],
-        "remote_summary": {},
-        "last_summary_mono": 0.0,
         "force_sync": False,
         "reset_warnings": False,
         "force_locked": False,

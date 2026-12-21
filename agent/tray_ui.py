@@ -1,15 +1,14 @@
 import json
-from pathlib import Path
+import webbrowser
 import subprocess
+from pathlib import Path
 import threading
 import time
+import urllib.request
 import tkinter as tk
 from tkinter import messagebox
-import urllib.request
-import webbrowser
-
-from PIL import Image, ImageDraw
 import pystray
+from PIL import Image, ImageDraw
 
 LOCAL_AGENT_API = "http://127.0.0.1:8765"
 
@@ -582,7 +581,6 @@ class ChildTrayApp:
                 except Exception:
                     pass
         webbrowser.open(url)
-
     def open_privacy_window(self):
         win = tk.Toplevel(self.root)
         win.title("Ứng dụng này ghi nhận gì về em?")
