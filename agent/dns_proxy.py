@@ -63,7 +63,7 @@ def _parse_qtype(data: bytes, qend: int) -> int:
 
 def _build_servfail(query: bytes, qend: int) -> bytes:
     tx_id = query[:2]
-    flags = struct.pack("!H", 0x8182)  # QR=1, RA=1, RCODE=2 (SERVFAIL)
+    flags = struct.pack("!H", 0x8182)
     qdcount = struct.unpack("!H", query[4:6])[0]
     counts = struct.pack("!HHHH", qdcount, 0, 0, 0)
     return tx_id + flags + counts + query[12:qend]
@@ -198,11 +198,11 @@ class LocalDNSProxy:
 
     def _forward_upstream(self, query: bytes) -> bytes | None:
         with self._lock:
-            targets = list(self.upstream_list)
+            targets = list(self.upstream_list[:2])
         for addr in targets:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as up:
-                    up.settimeout(1.5)
+                    up.settimeout(0.8)
                     up.sendto(query, addr)
                     resp, _ = up.recvfrom(4096)
                     if resp:

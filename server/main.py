@@ -44,7 +44,7 @@ _ensure_sqlite_columns()
 app = FastAPI(
     title="OGK-Server API",
     description="Hệ thống hỗ trợ quản lý sử dụng máy tính của trẻ em - Minh bạch & Đồng hành",
-    version="0.3.0",
+    version="0.3.1",
 )
 
 app.add_middleware(
@@ -57,6 +57,7 @@ app.add_middleware(
 
 POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
 RETENTION_DAYS = 90
+ONLINE_TTL_SEC = 25
 bearer_scheme = HTTPBearer(auto_error=False)
 
 ALLOWED_COMMAND_ACTIONS = {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}
@@ -152,6 +153,16 @@ def _current_bonus_epoch(device_id: str) -> int:
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def is_device_recently_seen(device: models.Device, now: datetime | None = None, ttl_sec: int = ONLINE_TTL_SEC) -> bool:
+    if not device.last_seen:
+        return False
+    ref = now or utcnow()
+    last = device.last_seen
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return (ref - last).total_seconds() <= ttl_sec
 
 
 def _extract_client_ip(request: Request, forwarded_ip: str | None = None) -> str:
@@ -421,6 +432,8 @@ class PolicyUpdateRequest(BaseModel):
     schedule_7x48: dict = {}
     blocked_domains: list[str] = []
     blocked_apps: list[str] = []
+    domain_reasons: dict[str, str] = {}
+    app_reasons: dict[str, str] = {}
     safesearch_enabled: bool = True
     actor: str | None = None
     client_ip: str | None = None
@@ -588,13 +601,22 @@ def get_child_summary(
         .limit(80)
         .all()
     )
+    raw_sched = json.loads(policy.schedule_7x48_json or "{}") if policy else {}
+    reasons = raw_sched.get("_reasons", {}) if isinstance(raw_sched, dict) else {}
+    dom_reasons = reasons.get("domains", {}) if isinstance(reasons, dict) else {}
+    app_reasons = reasons.get("apps", {}) if isinstance(reasons, dict) else {}
+
     blocked_events = []
     for e in ev_rows:
         ev_type = (e.event_type or "").strip()
         if "block" in ev_type or ev_type == "locked":
+            subj = e.target or "-"
+            subj_low = subj.lower()
+            reason_txt = app_reasons.get(subj_low) or dom_reasons.get(to_registrable_domain(subj_low)) or ""
             blocked_events.append({
                 "type": ev_type,
-                "subject": e.target or "-",
+                "subject": subj,
+                "reason": reason_txt,
                 "ts": e.occurred_at.isoformat() if e.occurred_at else None,
             })
 
@@ -617,6 +639,7 @@ def get_child_summary(
     limit_min = int(policy.daily_limit_minutes) if policy else 120
     used_sec = max(0, int(device.uptime_sec or 0))
     rem_sec = max(0, limit_min * 60 - used_sec)
+    recent_online = is_device_recently_seen(device)
 
     return {
         "device_id": device.id,
@@ -628,9 +651,9 @@ def get_child_summary(
         "remaining_seconds": rem_sec,
         "used_minutes": used_sec // 60,
         "remaining_minutes": rem_sec // 60,
-        "agent_status": device.agent_status,
-        "is_online": device.agent_status in {"online", "running", "paused"},
-        "is_paused": device.agent_status == "paused",
+        "agent_status": device.agent_status if recent_online else "offline",
+        "is_online": recent_online,
+        "is_paused": recent_online and device.agent_status == "paused",
         "stats": stats,
         "blocked_events": blocked_events[:20],
         "parent_changes": parent_changes,
@@ -676,6 +699,14 @@ async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
                 ws_manager.record_ack(device_id, cmd_id, action, status, latency_ms)
     except WebSocketDisconnect:
         ws_manager.disconnect(device_id, websocket)
+        db_disc = SessionLocal()
+        try:
+            dev = db_disc.query(models.Device).filter(models.Device.id == device_id).first()
+            if dev and not is_device_recently_seen(dev, ttl_sec=10):
+                dev.agent_status = "offline"
+                db_disc.commit()
+        finally:
+            db_disc.close()
 
 
 @app.post("/commands/{device_id}")
@@ -999,6 +1030,10 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
     domains = json.loads(policy.blocked_domains_json or "[]")
+    apps = json.loads(policy.blocked_apps_json or "[]")
+    raw_sched = json.loads(policy.schedule_7x48_json or "{}")
+    reasons = raw_sched.get("_reasons", {}) if isinstance(raw_sched, dict) else {}
+    clean_sched = {k: v for k, v in raw_sched.items() if k != "_reasons"} if isinstance(raw_sched, dict) else {}
     sig = policy.signature
     if not sig or sig == "unsigned" or sig.startswith("dev_sig_"):
         sig = sign_policy_payload(policy.device_id, policy.policy_version, policy.daily_limit_minutes, domains)
@@ -1006,9 +1041,11 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
-        "schedule_7x48": json.loads(policy.schedule_7x48_json or "{}"),
+        "schedule_7x48": clean_sched,
         "blocked_domains": domains,
-        "blocked_apps": json.loads(policy.blocked_apps_json or "[]"),
+        "blocked_apps": apps,
+        "domain_reasons": reasons.get("domains", {}) if isinstance(reasons, dict) else {},
+        "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
         "signature": sig,
     }
@@ -1101,6 +1138,7 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
         if not child_ids:
             return []
         query = query.filter(models.Device.child_id.in_(child_ids))
+    now = utcnow()
     rows = query.order_by(models.Device.last_seen.desc()).all()
     return [
         {
@@ -1110,7 +1148,8 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
             "os_version": d.os_version,
             "agent_version": d.agent_version,
             "current_policy_version": d.current_policy_version,
-            "agent_status": d.agent_status,
+            "agent_status": d.agent_status if is_device_recently_seen(d, now) else "offline",
+            "is_online": is_device_recently_seen(d, now),
             "uptime_sec": d.uptime_sec,
             "force_locked": bool(d.force_locked),
             "bonus_until": d.bonus_until.isoformat() if d.bonus_until else None,
@@ -1180,34 +1219,46 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     old_limit = int(policy.daily_limit_minutes)
     old_domains = json.loads(policy.blocked_domains_json or "[]")
     old_apps = json.loads(policy.blocked_apps_json or "[]")
-    old_schedule = json.loads(policy.schedule_7x48_json or "{}")
 
     next_version = policy.policy_version + 1
-    clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d.strip()]
-    clean_apps = [a.strip().lower() for a in payload.blocked_apps if a.strip()]
+    clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d and d.strip()]
+    clean_domains = [d for d in clean_domains if d]
+    clean_apps = [a.strip().lower() for a in payload.blocked_apps if a and a.strip()]
+
+    norm_dom_reasons = {
+        to_registrable_domain(k): (v or "").strip()
+        for k, v in (payload.domain_reasons or {}).items()
+        if to_registrable_domain(k)
+    }
+    norm_app_reasons = {
+        k.strip().lower(): (v or "").strip()
+        for k, v in (payload.app_reasons or {}).items()
+        if k and k.strip()
+    }
+    missing_domains = [d for d in clean_domains if not norm_dom_reasons.get(d)]
+    missing_apps = [a for a in clean_apps if not norm_app_reasons.get(a)]
+    if missing_domains or missing_apps:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Vui long nhap ly do cho tat ca ten mien/ung dung bi chan",
+                "missing_domains": missing_domains,
+                "missing_apps": missing_apps,
+            },
+        )
+
+    domain_reasons = {d: norm_dom_reasons[d] for d in clean_domains}
+    app_reasons = {a: norm_app_reasons[a] for a in clean_apps}
+
     new_limit = max(0, int(payload.daily_limit_minutes))
     sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
 
-    old_parts, new_parts = [], []
-    if old_limit != new_limit:
-        old_parts.append(f"Hạn mức: {old_limit} phút")
-        new_parts.append(f"Hạn mức: {new_limit} phút")
-    if sorted(old_domains) != sorted(clean_domains):
-        old_parts.append(f"Web chặn: {', '.join(old_domains) or 'Trống'}")
-        new_parts.append(f"Web chặn: {', '.join(clean_domains) or 'Trống'}")
-    if sorted(old_apps) != sorted(clean_apps):
-        old_parts.append(f"App chặn: {', '.join(old_apps) or 'Trống'}")
-        new_parts.append(f"App chặn: {', '.join(clean_apps) or 'Trống'}")
-    if old_schedule != (payload.schedule_7x48 or {}):
-        old_parts.append("Lịch giờ học/chơi cũ")
-        new_parts.append("Lịch giờ học/chơi cập nhật")
-    if not old_parts:
-        old_parts.append(f"Hạn mức: {old_limit} phút (v{policy.policy_version})")
-        new_parts.append(f"Hạn mức: {new_limit} phút (v{next_version})")
+    sched_to_save = dict(payload.schedule_7x48 or {})
+    sched_to_save["_reasons"] = {"domains": domain_reasons, "apps": app_reasons}
 
     policy.policy_version = next_version
     policy.daily_limit_minutes = new_limit
-    policy.schedule_7x48_json = json.dumps(payload.schedule_7x48)
+    policy.schedule_7x48_json = json.dumps(sched_to_save, ensure_ascii=False)
     policy.blocked_domains_json = json.dumps(clean_domains)
     policy.blocked_apps_json = json.dumps(clean_apps)
     policy.safesearch_enabled = payload.safesearch_enabled
@@ -1228,8 +1279,8 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
             "ip": _extract_client_ip(request, payload.client_ip),
             "policy_version": next_version,
             "daily_limit_minutes": new_limit,
-            "old_value": " | ".join(old_parts),
-            "new_value": " | ".join(new_parts),
+            "old_value": f"Hạn mức: {old_limit} phút | Web: {', '.join(old_domains) or 'Trống'} | App: {', '.join(old_apps) or 'Trống'}",
+            "new_value": f"Hạn mức: {new_limit} phút | Web: {', '.join(clean_domains) or 'Trống'} | App: {', '.join(clean_apps) or 'Trống'}",
         }, ensure_ascii=False),
     ))
     db.commit()
@@ -1239,9 +1290,11 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
-        "schedule_7x48": json.loads(policy.schedule_7x48_json or "{}"),
+        "schedule_7x48": sched_to_save,
         "blocked_domains": clean_domains,
         "blocked_apps": clean_apps,
+        "domain_reasons": domain_reasons,
+        "app_reasons": app_reasons,
         "safesearch_enabled": policy.safesearch_enabled,
         "signature": policy.signature,
     }

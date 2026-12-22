@@ -138,6 +138,7 @@ def get_current_user(request: Request) -> dict[str, Any] | None:
         return None
     return USERS.get(rec["email"])
 
+
 def get_client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for")
     if xff:
@@ -154,6 +155,50 @@ def verify_form_csrf(request: Request, csrf_token: str) -> None:
 
 def parse_csv_list(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _normalize_domain_key(raw: str) -> str:
+    d = str(raw or "").strip().lower()
+    d = re.sub(r"^https?://", "", d)
+    d = d.split("/")[0].split("?")[0].split("#")[0].strip(".")
+    if d.startswith("www."):
+        d = d[4:]
+    return d
+
+
+def _parse_reasons_json(raw: str | None, *, is_domain: bool = False) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in obj.items():
+        key = _normalize_domain_key(k) if is_domain else str(k or "").strip().lower()
+        val = str(v or "").strip()
+        if key and val:
+            out[key] = val
+    return out
+
+
+def _lookup_event_reason(
+    ev_type: str,
+    subject: str,
+    domain_reasons: dict[str, str],
+    app_reasons: dict[str, str],
+) -> str:
+    subj = str(subject or "").strip().lower()
+    if not subj or subj == "-":
+        return ""
+    norm_dom = _normalize_domain_key(subj)
+    if "domain" in ev_type:
+        return domain_reasons.get(norm_dom) or domain_reasons.get(subj) or ""
+    if "app" in ev_type:
+        return app_reasons.get(subj) or ""
+    return app_reasons.get(subj) or domain_reasons.get(norm_dom) or domain_reasons.get(subj) or ""
 
 
 def parse_dt(val: str | None) -> datetime:
@@ -215,7 +260,6 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         except httpx.HTTPError:
             devices = []
 
-        # Sắp xếp thiết bị: luôn đưa thiết bị có last_seen mới nhất (đang Online) lên đầu tiên
         devices.sort(
             key=lambda d: parse_dt(d.get("last_seen")).timestamp() if d.get("last_seen") else 0.0,
             reverse=True,
@@ -224,7 +268,6 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         device_ids = [d["device_id"] for d in devices if d.get("device_id")]
         selected_id = requested_device_id or SELECTED_DEVICE.get(user_email)
 
-        # Kiểm tra xem thiết bị đang chọn có còn Online (gửi heartbeat trong 15s gần đây) không
         now_check = datetime.now(timezone.utc)
         selected_dev_obj = next((d for d in devices if d.get("device_id") == selected_id), None)
         selected_is_online = False
@@ -239,7 +282,6 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         elif selected_id in device_ids and selected_is_online:
             active_device_id = selected_id
         else:
-            # Tự động chuyển sang thiết bị mới nhất đang Online (devices[0])
             active_device_id = device_ids[0] if device_ids else None
 
         if active_device_id:
@@ -320,6 +362,24 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
 
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
     blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
+    domain_reasons_map = (
+        {
+            _normalize_domain_key(k): str(v).strip()
+            for k, v in (policy_data.get("domain_reasons") or {}).items()
+            if _normalize_domain_key(k) and str(v or "").strip()
+        }
+        if policy_data and isinstance(policy_data.get("domain_reasons"), dict)
+        else {}
+    )
+    app_reasons_map = (
+        {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in (policy_data.get("app_reasons") or {}).items()
+            if str(k or "").strip() and str(v or "").strip()
+        }
+        if policy_data and isinstance(policy_data.get("app_reasons"), dict)
+        else {}
+    )
 
     important_types = {
         "blocked_app",
@@ -343,11 +403,13 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         if "block" in ev_type:
             blocked_count += 1
         if ev_type not in {"app_start", "active_session"} or ev_type in important_types:
+            subj = e.get("target") or e.get("subject") or detail.get("subject") or "-"
             events.append(
                 {
                     "ts": parse_dt(e.get("occurred_at") or e.get("ts")),
                     "type": ev_type,
-                    "subject": e.get("target") or e.get("subject") or detail.get("subject") or "-",
+                    "subject": subj,
+                    "reason": _lookup_event_reason(ev_type, subj, domain_reasons_map, app_reasons_map),
                     "duration_sec": dur,
                 }
             )
@@ -482,6 +544,8 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "daily_quota_weekend_min": weekend_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
+        "domain_reasons": domain_reasons_map,
+        "app_reasons": app_reasons_map,
         "schedule_7x48": policy_data.get("schedule_7x48", {}) if policy_data else {},
     }
 
@@ -506,6 +570,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             "blocked_summary": {"total": blocked_count, "apps": 0, "domains": 0},
         },
     }
+
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -687,6 +752,7 @@ def live_feeds(request: Request):
                 "ts": ev["ts"].strftime("%d/%m %H:%M"),
                 "type": ev["type"],
                 "subject": ev["subject"],
+                "reason": ev.get("reason") or "",
                 "duration_sec": ev["duration_sec"],
             }
             for ev in data["events"]
@@ -729,6 +795,8 @@ def update_policy(
     quota_weekend: int = Form(...),
     blocked_domains: str = Form(""),
     blocked_apps: str = Form(""),
+    domain_reasons_json: str = Form("{}"),
+    app_reasons_json: str = Form("{}"),
     schedule_7x48_json: str = Form("{}"),
 ):
     user = get_current_user(request)
@@ -741,19 +809,29 @@ def update_policy(
         we = max(0, int(quota_weekend))
         QUOTA_BY_DEVICE[device_id] = {"weekday": wd, "weekend": we}
         effective_limit = we if datetime.now().weekday() >= 5 else wd
+        dom_list = [_normalize_domain_key(d) for d in parse_csv_list(blocked_domains)]
+        dom_list = [d for d in dom_list if d]
+        app_list = [a.lower() for a in parse_csv_list(blocked_apps)]
+        dom_reasons = _parse_reasons_json(domain_reasons_json, is_domain=True)
+        app_reasons = _parse_reasons_json(app_reasons_json, is_domain=False)
+
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
-            client.put(
+            r = client.put(
                 f"/policy/{device_id}",
                 json={
                     "daily_limit_minutes": effective_limit,
                     "schedule_7x48": json.loads(schedule_7x48_json or "{}") if schedule_7x48_json else {},
-                    "blocked_domains": parse_csv_list(blocked_domains),
-                    "blocked_apps": parse_csv_list(blocked_apps),
+                    "blocked_domains": dom_list,
+                    "blocked_apps": app_list,
+                    "domain_reasons": {d: dom_reasons[d] for d in dom_list if dom_reasons.get(d)},
+                    "app_reasons": {a: app_reasons[a] for a in app_list if app_reasons.get(a)},
                     "safesearch_enabled": True,
-                    "actor": user["email"],             
-                    "client_ip": get_client_ip(request), 
+                    "actor": user["email"],
+                    "client_ip": get_client_ip(request),
                 },
             )
+            if r.status_code >= 400:
+                print(f"[dash][POLICY] Loi {r.status_code} cho {device_id}: {r.text}")
     return RedirectResponse("/dashboard", status_code=302)
 
 
@@ -778,8 +856,8 @@ def send_device_command(
                     json={
                         "action": action,
                         "payload": payload,
-                        "actor": user["email"],              # <-- THÊM
-                        "client_ip": get_client_ip(request), # <-- THÊM
+                        "actor": user["email"],
+                        "client_ip": get_client_ip(request),
                     },
                 )
                 if r.status_code >= 400:
@@ -903,6 +981,7 @@ def create_enroll_code_for_user(request: Request):
 
     return {"error": "Không thể tạo mã ghép đôi lúc này."}
 
+
 def _serialize_child_view_payload(
     *,
     child: dict[str, Any],
@@ -935,6 +1014,7 @@ def _serialize_child_view_payload(
             {
                 "type": ev.get("type") or "event",
                 "subject": ev.get("subject") or "-",
+                "reason": ev.get("reason") or "",
                 "duration_sec": int(ev.get("duration_sec") or 0),
                 "ts": ev["ts"].isoformat() if hasattr(ev.get("ts"), "isoformat") else ev.get("ts"),
             }
@@ -1011,6 +1091,8 @@ def api_child_view_by_device(device_id: str):
 
     total_sec = max(0, int(device_info.get("uptime_sec") or 0))
     daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
+    dom_reasons = (policy_data.get("domain_reasons") or {}) if policy_data and isinstance(policy_data.get("domain_reasons"), dict) else {}
+    app_reasons = (policy_data.get("app_reasons") or {}) if policy_data and isinstance(policy_data.get("app_reasons"), dict) else {}
 
     blocked_count = 0
     events = []
@@ -1018,11 +1100,13 @@ def api_child_view_by_device(device_id: str):
         ev_type = (e.get("event_type") or "event").strip()
         if "block" in ev_type:
             blocked_count += 1
+        subj = e.get("target") or "-"
         events.append(
             {
                 "ts": parse_dt(e.get("occurred_at") or e.get("ts")),
                 "type": ev_type,
-                "subject": e.get("target") or "-",
+                "subject": subj,
+                "reason": _lookup_event_reason(ev_type, subj, dom_reasons, app_reasons),
                 "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
             }
         )
@@ -1086,6 +1170,7 @@ def api_child_view_by_device(device_id: str):
         },
     )
 
+
 @app.get("/child-view", response_class=HTMLResponse)
 def child_view(request: Request):
     user = get_current_user(request)
@@ -1147,6 +1232,8 @@ def child_view_by_device(device_id: str, request: Request):
 
     total_sec = max(0, int(device_info.get("uptime_sec") or 0))
     daily_limit = int(policy_data.get("daily_limit_minutes") or 120) if policy_data else 120
+    dom_reasons = (policy_data.get("domain_reasons") or {}) if policy_data and isinstance(policy_data.get("domain_reasons"), dict) else {}
+    app_reasons = (policy_data.get("app_reasons") or {}) if policy_data and isinstance(policy_data.get("app_reasons"), dict) else {}
 
     blocked_count = 0
     events = []
@@ -1154,10 +1241,12 @@ def child_view_by_device(device_id: str, request: Request):
         ev_type = (e.get("event_type") or "event").strip()
         if "block" in ev_type:
             blocked_count += 1
+        subj = e.get("target") or "-"
         events.append(
             {
                 "type": ev_type,
-                "subject": e.get("target") or "-",
+                "subject": subj,
+                "reason": _lookup_event_reason(ev_type, subj, dom_reasons, app_reasons),
                 "duration_sec": int((e.get("detail") or {}).get("duration_sec") or 0),
             }
         )
