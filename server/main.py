@@ -82,6 +82,58 @@ EVENT_TYPE_ALIAS = {
 }
 MULTI_PART_TLDS = {"co.uk", "com.vn", "edu.vn", "gov.vn", "net.vn", "org.vn", "com.au"}
 
+NOISE_EXACT = {
+    "example.com",
+    "localhost",
+    "msn.com",
+    "bing.com",
+    "microsoft.com",
+    "msftstatic.com",
+    "msedge.net",
+    "akamaized.net",
+    "scorecardresearch.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "gstatic.com",
+    "windowsupdate.com",
+    "digicert.com",
+    "ocsp.digicert.com",
+}
+
+NOISE_PATTERNS = re.compile(
+    r"(^|\.)("
+    r"arpa|local|lan|home|"
+    r"doubleclick|googlesyndication|googleadservices|googletagmanager|google-analytics|"
+    r"criteo|adnxs|taboola|outbrain|mgid|popads|adtimaserver|adtima|"
+    r"clarity\.ms|hotjar|scorecardresearch|sentry|datadog|newrelic|"
+    r"msedge\.net|trafficmanager\.net|akamaized\.net|akamai\.net|edgekey\.net|edgesuite\.net|"
+    r"cloudfront\.net|fastly\.net|cloudflare-dns\.com|"
+    r"zadn\.vn|zdn\.vn|bmcdn\.me|fbcdn\.net|cdninstagram\.com|ytimg\.com|ggpht\.com|googleusercontent\.com"
+    r")(\.|$)",
+    re.IGNORECASE,
+)
+
+NOISE_SUBSTRINGS = (
+    "cdn.",
+    "static.",
+    "assets.",
+    "media.",
+    "img.",
+    "thumb.",
+    "ads.",
+    "adservice",
+    "adserver",
+    "analytics",
+    "telemetry",
+    "metrics",
+    "tracking",
+    "tracker",
+    "pixel",
+    "beacon",
+    "log.",
+    "logs.",
+)
+
 BONUS_EPOCH_BY_DEVICE: dict[str, int] = {}
 BONUS_EPOCH_LOCK = threading.Lock()
 
@@ -233,6 +285,22 @@ def to_registrable_domain(raw: str) -> str:
     if tail2 in MULTI_PART_TLDS and len(parts) >= 3:
         return ".".join(parts[-3:])
     return tail2
+
+
+def is_noise_domain(domain: str) -> bool:
+    d = (domain or "").strip().lower().rstrip(".")
+    if not d or "." not in d:
+        return True
+    if d in NOISE_EXACT:
+        return True
+    if NOISE_PATTERNS.search(d):
+        return True
+    reg = to_registrable_domain(d)
+    if reg in NOISE_EXACT or NOISE_PATTERNS.search(reg):
+        return True
+    if any(tok in d for tok in NOISE_SUBSTRINGS):
+        return True
+    return False
 
 
 def sanitize_event(raw_type: str, raw_target: str | None) -> tuple[str, str]:
@@ -445,8 +513,13 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
                 entry["blocked_count"] += 1
                 blocked_apps_cnt += 1
         elif ev_type in {"domain_query", "blocked_domain"} and target:
+            dom_lower = to_registrable_domain(target)
+            if not dom_lower:
+                continue
+            if ev_type != "blocked_domain" and is_noise_domain(target):
+                continue
             entry = domain_stats.setdefault(
-                target, {"domain": target, "query_count": 0, "blocked_count": 0}
+                dom_lower, {"domain": dom_lower, "query_count": 0, "blocked_count": 0}
             )
             entry["query_count"] += 1
             if ev_type == "blocked_domain":
@@ -963,7 +1036,7 @@ def ingest_events(
             "duration_sec": max(0, int(detail.get("duration_sec", 0) or 0)),
             "policy_id": policy_id,
         }
-        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms"):
+        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source"):
             if k in detail:
                 safe_detail[k] = detail[k]
         db.add(models.EventLog(
