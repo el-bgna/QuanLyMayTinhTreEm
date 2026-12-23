@@ -5,6 +5,8 @@ import threading
 import time
 from typing import Callable, Iterable
 
+from categorizer import DomainCategorizer
+
 ALWAYS_ALLOW_SUFFIXES = (
     ".edu.vn",
     ".gov.vn",
@@ -125,6 +127,7 @@ class LocalDNSProxy:
         self._max_workers = max(4, int(max_workers))
         self._blocked_domains: set[str] = set()
         self._safesearch_enabled: bool = True
+        self.categorizer = DomainCategorizer()
         self._last_logged: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -188,7 +191,9 @@ class LocalDNSProxy:
         if not d or self._is_always_allowed(d):
             return False
         with self._lock:
-            return any(d == r or d.endswith("." + r) for r in self._blocked_domains)
+            if any(d == r or d.endswith("." + r) for r in self._blocked_domains):
+                return True
+        return self.categorizer.is_blocked(d)
 
     def _get_safesearch_target(self, domain: str) -> str | None:
         with self._lock:

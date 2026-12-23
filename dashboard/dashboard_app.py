@@ -96,7 +96,6 @@ def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, st
 
 USERS, SESSIONS = load_auth_store()
 SELECTED_DEVICE: dict[str, str] = {}
-QUOTA_BY_DEVICE: dict[str, dict[str, int]] = {}
 
 
 def render_page(
@@ -237,6 +236,8 @@ def parse_dt(val: str | None) -> datetime:
 
 
 def get_active_quota(child_data: dict[str, Any]) -> int:
+    if child_data.get("daily_limit_today") is not None:
+        return int(child_data["daily_limit_today"])
     is_weekend = datetime.now().weekday() >= 5
     return (
         int(child_data["daily_quota_weekend_min"])
@@ -358,25 +359,11 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         if policy_data and policy_data.get("daily_limit_minutes") is not None
         else 120
     )
-    is_weekend_now = datetime.now().weekday() >= 5
 
-    if policy_data and policy_data.get("daily_limit_minutes") is not None:
-        if active_device_id:
-            cur_q = dict(QUOTA_BY_DEVICE.get(active_device_id, {}))
-            if is_weekend_now:
-                cur_q["weekend"] = server_daily_limit
-                cur_q.setdefault("weekday", server_daily_limit)
-            else:
-                cur_q["weekday"] = server_daily_limit
-                cur_q.setdefault("weekend", server_daily_limit)
-            QUOTA_BY_DEVICE[active_device_id] = cur_q
-            weekday_limit = int(cur_q["weekday"])
-            weekend_limit = int(cur_q["weekend"])
-        else:
-            weekday_limit = server_daily_limit
-            weekend_limit = server_daily_limit
-
-    effective_daily_limit = weekend_limit if is_weekend_now else weekday_limit
+    effective_daily_limit = server_daily_limit
+    if policy_data:
+        weekday_limit = int(policy_data.get("quota_weekday", server_daily_limit))
+        weekend_limit = int(policy_data.get("quota_weekend", server_daily_limit))
 
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
     blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
@@ -516,6 +503,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "policy_version": policy_data.get("policy_version", 1) if policy_data else 1,
         "daily_quota_weekday_min": weekday_limit,
         "daily_quota_weekend_min": weekend_limit,
+        "daily_limit_today": effective_daily_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
         "domain_reasons": domain_reasons_map,
@@ -782,7 +770,6 @@ def update_policy(
     if device_id:
         wd = max(0, int(quota_weekday))
         we = max(0, int(quota_weekend))
-        QUOTA_BY_DEVICE[device_id] = {"weekday": wd, "weekend": we}
         effective_limit = we if datetime.now().weekday() >= 5 else wd
         dom_list = [_normalize_domain_key(d) for d in parse_csv_list(blocked_domains)]
         dom_list = [d for d in dom_list if d]
@@ -912,11 +899,6 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
 
     try:
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
-            r_dev = client.get("/devices", params={"parent_email": user["email"]})
-            if r_dev.status_code == 200:
-                for d in r_dev.json():
-                    if int(d.get("child_id", -1)) == int(child_id):
-                        QUOTA_BY_DEVICE.pop(d.get("device_id", ""), None)
             client.delete(
                 f"/children/{child_id}/data",
                 headers=server_headers(request, user["email"]),
@@ -951,8 +933,19 @@ def create_enroll_code_for_user(request: Request):
         except httpx.HTTPError:
             child_id = None
 
-        if child_id is None and USERS.get(user_email, {}).get("child_id"):
-            child_id = int(USERS[user_email]["child_id"])
+        if child_id is None:
+            # Server chưa có hồ sơ (ví dụ vừa xóa database): đăng ký lại
+            info = USERS.get(user_email, {})
+            try:
+                r_reg = client.post(
+                    "/auth/register-parent",
+                    headers=server_headers(request, user_email),
+                    json={"email": user_email, "password_hash": info.get("password_hash", ""), "child_name": info.get("child_name") or "Bé"},
+                )
+                if r_reg.status_code in (200, 201):
+                    child_id = int(r_reg.json()["child_id"])
+            except httpx.HTTPError:
+                child_id = None
 
         if child_id is None:
             return {"error": "Không tìm thấy hồ sơ trẻ thuộc tài khoản này trên Server."}

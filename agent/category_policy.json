@@ -1,0 +1,11 @@
+{
+  "age_group": "6-11",
+  "policy": {
+    "giao_duc": "allow",
+    "giai_tri": "allow",
+    "mang_xa_hoi": "block",
+    "tro_choi": "block",
+    "khong_phu_hop": "block",
+    "chua_phan_loai": "allow"
+  }
+}

@@ -551,6 +551,8 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
             pass
 
         def _send_cors_headers(self) -> None:
+            if self.path.split("?", 1)[0] == "/extension-config":
+                return  # chứa token thiết bị: không cho trang web khác đọc
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -696,7 +698,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
-    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
+    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
     parser.add_argument("--enroll-code", default="")
     parser.add_argument("--interval", type=int, default=3)
     parser.add_argument("--request-time", type=int, default=0)
@@ -710,7 +712,7 @@ def main() -> None:
     atexit.register(restore_system_dns)
 
     cfg = load_config()
-    server_url = args.server.rstrip("/")
+    server_url = (args.server or cfg.get("server_url") or "http://127.0.0.1:8000").rstrip("/")
 
     if args.enroll_code or not cfg.get("device_token"):
         code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
@@ -748,8 +750,9 @@ def main() -> None:
     cfg.setdefault("last_bonus_epoch", 0)
 
     current_day = today_str()
+    fallback_used = cfg.get("used_seconds", 0) if cfg.get("usage_date") == current_day else 0
+    cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, fallback_used))
     cfg["usage_date"] = current_day
-    cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, cfg.get("used_seconds", 0)))
     device_id = cfg["device_id"]
     token = cfg["device_token"]
 
@@ -785,7 +788,8 @@ def main() -> None:
     def on_dns_event(ev_type: str, domain: str) -> None:
         if domain.strip().lower().rstrip(".") != "example.com":
             with cfg_lock:
-                enqueue_event(ev_type, domain, duration_sec=0)
+                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
+                enqueue_event(ev_type, domain, detail=detail)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
     dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
@@ -815,6 +819,16 @@ def main() -> None:
         cfg.pop("last_bonus_until", None)
         cfg["last_bonus_epoch"] = 0
 
+    def _grant_minutes(payload: dict, day_key: str) -> None:
+        # Server đã cộng phút vào hạn mức; ở đây chỉ bỏ phần dùng lố để bé được đúng số phút đó
+        mins = max(1, min(int(payload.get("minutes", 15) or 15), 120))
+        used = int(cfg.get("used_seconds", 0))
+        new_limit = payload.get("daily_limit_minutes")
+        if new_limit is not None:
+            used = min(used, max(0, int(new_limit) - mins) * 60)
+        cfg["used_seconds"] = used
+        cfg.setdefault("usage_by_date", {})[day_key] = used
+
     def handle_ws_cmd(action: str, payload: dict) -> None:
         snapshot = None
         day_key = today_str()
@@ -835,8 +849,7 @@ def main() -> None:
                 state_ref["force_locked"] = False
                 state_ref["force_sync"] = True
                 state_ref["reset_warnings"] = True
-                cfg["used_seconds"] = 0
-                cfg.setdefault("usage_by_date", {})[day_key] = 0
+                _grant_minutes(payload, day_key)
                 enqueue_event("override_granted", "parent_unlock_now", 0, {"action": "unlock_now"})
                 snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
             elif action == "add_15m":
@@ -845,10 +858,7 @@ def main() -> None:
                 state_ref["force_locked"] = False
                 state_ref["force_sync"] = True
                 state_ref["reset_warnings"] = True
-                cur_used = int(cfg.get("used_seconds", 0))
-                new_used = max(0, cur_used - mins * 60)
-                cfg["used_seconds"] = new_used
-                cfg.setdefault("usage_by_date", {})[day_key] = new_used
+                _grant_minutes(payload, day_key)
                 enqueue_event("override_granted", "parent_add_15m", mins * 60, {"minutes": mins})
                 snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
         if snapshot is not None:
@@ -885,6 +895,20 @@ def main() -> None:
 
     local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
 
+    def wipe_local_data(nonce: str) -> None:
+        with cfg_lock:
+            if cfg.get("last_wipe_nonce") != nonce:
+                today = today_str()
+                cfg["offline_queue"] = []
+                cfg["usage_by_date"] = {today: int(cfg.get("used_seconds", 0))}  # giữ giờ đã dùng hôm nay
+                cfg["learned_app_map"] = {}
+                cfg["learned_app_hashes"] = []
+                cfg["notified_request_ids"] = []
+                cfg["last_wipe_nonce"] = nonce
+                state_ref["remote_summary"] = {}
+                flush_config_locked()
+        api_request(f"{server_url}/devices/{device_id}/wipe-ack", method="POST", payload={"wipe_nonce": nonce}, token=token, timeout=2.5)
+
     def heartbeat_worker() -> None:
         first_sync_done = False
         while not stop_workers.is_set():
@@ -914,6 +938,8 @@ def main() -> None:
                 )
                 online = True
                 if isinstance(hb, dict):
+                    if hb.get("wipe_requested") and hb.get("wipe_nonce"):
+                        wipe_local_data(str(hb["wipe_nonce"]))
                     if "force_locked" in hb:
                         hb_force_locked = bool(hb.get("force_locked"))
                     hb_latest_ver = int(hb.get("latest_policy_version", current_ver))
@@ -994,7 +1020,10 @@ def main() -> None:
         while True:
             now_mono = time.monotonic()
             elapsed = max(0, int(now_mono - last_tick))
-            last_tick = now_mono
+            if elapsed > 60:  # máy vừa ngủ/treo: không tính khoảng này
+                elapsed, last_tick = 0, now_mono
+            else:
+                last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
             idle_sec = get_idle_seconds()
             is_idle = idle_sec > IDLE_LIMIT_SEC
@@ -1003,6 +1032,8 @@ def main() -> None:
                 today_key = today_str()
                 if today_key != warned_day:
                     warned_day = today_key
+                    cfg["usage_date"] = today_key
+                    cfg["used_seconds"] = int(cfg["usage_by_date"].get(today_key, 0))
                     warned_marks.clear()
                     grace_started_mono = None
                 if state_ref.get("reset_warnings"):
@@ -1072,7 +1103,7 @@ def main() -> None:
             if warn_to_show is not None:
                 mark, title, msg = warn_to_show
                 with cfg_lock:
-                    state_ref.setdefault("pending_notifications", []).append({"id": f"warn-{mark}", "title": title, "message": msg})
+                    state_ref.setdefault("pending_notifications", []).append({"id": f"warn-{mark}-{int(time.time())}", "title": title, "message": msg})
                 if not args.no_popup:
                     show_transparent_block_popup(title, msg, key=f"warn-{mark}")
 

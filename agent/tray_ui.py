@@ -35,7 +35,7 @@ class ChildTrayApp:
             "is_paused": False,
             "recent_usage": [],
         }
-        self.seen_notification_ids: set[int] = set()
+        self.seen_notification_ids: set[str] = set()
         self.has_initial_sync = False
         self.running = True
         self.icon = None
@@ -133,10 +133,10 @@ class ChildTrayApp:
                             if not msg:
                                 continue
                             nid = notif.get("id")
-                            if nid is not None and int(nid) in self.seen_notification_ids:
+                            if nid is not None and str(nid) in self.seen_notification_ids:
                                 continue
                             if nid is not None:
-                                self.seen_notification_ids.add(int(nid))
+                                self.seen_notification_ids.add(str(nid))
                             title = str(notif.get("title") or "Phản hồi từ bố/mẹ")
                             self.root.after(
                                 0,
@@ -263,6 +263,9 @@ class ChildTrayApp:
             )
             with urllib.request.urlopen(req, timeout=3) as resp:
                 if resp.status == 200:
+                    if not json.loads(resp.read().decode("utf-8")).get("sent_request"):
+                        messagebox.showerror("Chưa gửi được", "Máy chủ chưa nhận được yêu cầu. Em thử lại sau nhé!")
+                        return
                     messagebox.showinfo(
                         "Đã gửi yêu cầu",
                         "Yêu cầu của em đã được gửi tới bố/mẹ. Hãy chờ phản hồi nhé!",

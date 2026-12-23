@@ -20,7 +20,7 @@ Thư mục này chứa extension phục vụ chặn domain và đồng bộ cấ
    - Chrome: `chrome://extensions/`
 2. Bật **Developer mode** (Chế độ dành cho nhà phát triển).
 3. Bấm **Load unpacked** (Tải tiện ích đã giải nén).
-4. Chọn đúng thư mục `browser_extension` (thư mục chứa `manifest.json`)[cite: 15].
+4. Chọn đúng thư mục `browser_extension` (thư mục chứa `manifest.json`).
 5. Ghim extension lên thanh công cụ để tiện kiểm tra trạng thái.
 
 ## Kiểm tra nhanh sau khi cài
@@ -28,3 +28,4 @@ Thư mục này chứa extension phục vụ chặn domain và đồng bộ cấ
 2. Kiểm tra endpoint cấu hình của Agent bằng trình duyệt hoặc PowerShell:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:8765/extension-config
+   ```

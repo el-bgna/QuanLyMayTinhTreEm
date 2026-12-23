@@ -208,8 +208,38 @@ def generate_enroll_code(length: int = 8) -> str:
 
 
 def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
-    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
+    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(set(blocked_domains)))}".encode("utf-8")
     return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+def apply_daily_quota(policy: models.Policy) -> bool:
+    """Sang ngày mới thì đưa hạn mức về đúng mức ngày thường/cuối tuần (bỏ giờ cộng thêm hôm trước)."""
+    sched = json.loads(policy.schedule_7x48_json or "{}")
+    quota = sched.get("_quota")
+    now_local = datetime.now()
+    today = now_local.strftime("%Y-%m-%d")
+    if not quota or quota.get("date") == today:
+        return False
+    base = int(quota.get("weekend" if now_local.weekday() >= 5 else "weekday", policy.daily_limit_minutes))
+    quota["date"] = today
+    policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
+    if base == policy.daily_limit_minutes:
+        return False
+    policy.daily_limit_minutes = base
+    policy.policy_version = int(policy.policy_version) + 1
+    domains = json.loads(policy.blocked_domains_json or "[]")
+    policy.signature = sign_policy_payload(policy.device_id, policy.policy_version, base, domains)
+    return True
+
+
+def remember_base_quota(policy: models.Policy) -> None:
+    """Gọi trước khi cộng giờ, để hôm sau còn biết hạn mức gốc."""
+    apply_daily_quota(policy)
+    sched = json.loads(policy.schedule_7x48_json or "{}")
+    if not sched.get("_quota"):
+        limit = int(policy.daily_limit_minutes)
+        sched["_quota"] = {"weekday": limit, "weekend": limit, "date": datetime.now().strftime("%Y-%m-%d")}
+        policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
 
 
 class AgentWSManager:
@@ -368,6 +398,12 @@ def seed_initial_data():
             db.add(parent)
             db.commit()
             db.refresh(parent)
+
+        # Gắn hồ sơ mẫu với tài khoản mặc định của Dashboard, nếu không sẽ không thấy thiết bị
+        default_email = "parent@example.com"
+        if not parent.email and not db.query(models.Parent).filter(models.Parent.email == default_email).first():
+            parent.email = default_email
+            db.commit()
 
         child = db.query(models.Child).filter(models.Child.parent_id == parent.id).first()
         if not child:
@@ -739,6 +775,7 @@ async def dispatch_command(
 
         policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
         if policy:
+            remember_base_quota(policy)
             old_limit = int(policy.daily_limit_minutes)
             domains = json.loads(policy.blocked_domains_json or "[]")
             policy.daily_limit_minutes = max(0, old_limit + unlock_mins)
@@ -894,6 +931,8 @@ def device_heartbeat(
     device.current_policy_version = payload.policy_version
 
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
+    if policy:
+        apply_daily_quota(policy)
     latest_policy_version = policy.policy_version if policy else 1
     wipe_nonce = device.wipe_pending_nonce
 
@@ -1011,6 +1050,8 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
+        "quota_weekday": raw_sched.get("_quota", {}).get("weekday", policy.daily_limit_minutes),
+        "quota_weekend": raw_sched.get("_quota", {}).get("weekend", policy.daily_limit_minutes),
         "schedule_7x48": clean_sched,
         "blocked_domains": domains,
         "blocked_apps": apps,
@@ -1032,8 +1073,10 @@ def ingest_events(
     policy_id = str(policy.policy_version) if policy else "1"
     accepted = 0
     deduplicated = 0
+    seen_keys: set[str] = set()
     for item in payload.events:
-        exists = db.query(models.EventLog).filter(models.EventLog.idempotency_key == item.idempotency_key).first()
+        exists = item.idempotency_key in seen_keys or db.query(models.EventLog).filter(models.EventLog.idempotency_key == item.idempotency_key).first()
+        seen_keys.add(item.idempotency_key)
         if exists:
             deduplicated += 1
             continue
@@ -1193,7 +1236,7 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
 
     next_version = policy.policy_version + 1
     clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d and d.strip()]
-    clean_domains = [d for d in clean_domains if d]
+    clean_domains = list(dict.fromkeys(d for d in clean_domains if d))
     clean_apps = [a.strip().lower() for a in payload.blocked_apps if a and a.strip()]
 
     norm_dom_reasons = {
@@ -1229,6 +1272,7 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     sched_to_save["_quota"] = {
         "weekday": payload.quota_weekday if payload.quota_weekday is not None else old_quota.get("weekday", new_limit),
         "weekend": payload.quota_weekend if payload.quota_weekend is not None else old_quota.get("weekend", new_limit),
+        "date": datetime.now().strftime("%Y-%m-%d"),
     }
 
     policy.policy_version = next_version
@@ -1290,6 +1334,7 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
             apps = json.loads(policy.blocked_apps_json or "[]")
             changed = False
             if req.request_type == "extend_time" and payload.extra_minutes > 0:
+                remember_base_quota(policy)
                 old_lim = int(policy.daily_limit_minutes)
                 policy.daily_limit_minutes = max(0, old_lim + int(payload.extra_minutes))
                 old_val_str = f"Hạn mức {old_lim} phút (Chờ duyệt +{payload.extra_minutes}m)"

@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 WORK = Path(tempfile.mkdtemp())
 (WORK / "server").mkdir()
 os.chdir(WORK)
+os.environ["OGK_DB_URL"] = f"sqlite:///{(WORK / 'server' / 'ogk_server.db').as_posix()}"
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
