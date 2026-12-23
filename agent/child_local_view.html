@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hôm nay em đã dùng gì?</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #f1f5f9; color: #0f172a; padding: 20px; }
+    .container { max-width: 1120px; margin: 0 auto; }
+    .hero { background: linear-gradient(135deg, #e0f2fe 0%, #f0fdf4 100%); border: 1px solid #bae6fd; border-radius: 16px; padding: 20px; margin-bottom: 16px; }
+    .hero-top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .hero h2 { margin: 0 0 4px; font-size: 22px; }
+    .muted { color: #475569; font-size: 14px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin: 16px 0; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px; }
+    .stat-label { font-size: 13px; color: #475569; }
+    .stat-num { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .bar-wrap { background: #e2e8f0; border-radius: 999px; height: 14px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; width: 0%; background: #22c55e; transition: width 0.35s ease; }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-bottom: 14px; }
+    .card h3 { margin: 0 0 8px; font-size: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    th { color: #475569; font-weight: 600; }
+    .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .b-app { background: #e0f2fe; color: #0369a1; }
+    .b-ok { background: #dcfce7; color: #15803d; }
+    .b-warn { background: #fef3c7; color: #b45309; }
+    .b-blk { background: #fee2e2; color: #b91c1c; }
+    .privacy { background: #f8fafc; border: 1px dashed #94a3b8; border-radius: 14px; padding: 16px; }
+    .status-pill { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #fff; border: 1px solid #cbd5e1; }
+    .alert-banner { display: none; background: #fef2f2; border: 1px solid #fca5a5; border-left: 5px solid #dc2626; color: #7f1d1d; border-radius: 14px; padding: 14px 16px; margin-bottom: 14px; }
+    .alert-banner.show { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+    .alert-close { background: #ffffff; border: 1px solid #fca5a5; color: #991b1b; border-radius: 8px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div id="notif-banner" class="alert-banner">
+      <div>
+        <div id="notif-title" style="font-weight:700; font-size:15px; margin-bottom:4px;"></div>
+        <div id="notif-msg" style="font-size:13px; white-space:pre-line;"></div>
+      </div>
+      <button id="notif-close" class="alert-close" type="button">Đã hiểu</button>
+    </div>
+
+    <div class="hero">
+      <div class="hero-top">
+        <div style="flex:1; min-width:260px;">
+          <h2 id="hero-title">Hôm nay em đã dùng gì?</h2>
+          <div class="muted">Góc minh bạch riêng cho em — đồng bộ trực tiếp theo thời gian thực.</div>
+        </div>
+        <span id="live-pill" class="status-pill">Đang đồng bộ...</span>
+      </div>
+      <div class="cards">
+        <div class="card" style="border-left:5px solid #0284c7;">
+          <div class="stat-label">Thời gian em đã dùng</div>
+          <div class="stat-num" id="used-txt" style="color:#0369a1;">0 phút</div>
+        </div>
+        <div class="card" style="border-left:5px solid #16a34a;">
+          <div class="stat-label">Thời gian còn lại hôm nay</div>
+          <div class="stat-num" id="rem-txt" style="color:#15803d;">0 / 120 phút</div>
+        </div>
+        <div class="card" style="border-left:5px solid #f59e0b;">
+          <div class="stat-label">Lá chắn bảo vệ đã chặn</div>
+          <div class="stat-num" id="blk-txt" style="color:#b45309;">0 lần</div>
+        </div>
+      </div>
+      <div class="card" style="padding:12px 14px;">
+        <div style="display:flex; justify-content:space-between; gap:10px; font-size:13px; font-weight:600; flex-wrap:wrap;">
+          <span id="pct-label">Mức sử dụng trong ngày (0%)</span>
+          <span id="tip-label">Đang tải...</span>
+        </div>
+        <div class="bar-wrap"><div class="bar-fill" id="pct-bar"></div></div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3>💻 Các ứng dụng em đã mở hôm nay</h3>
+        <table>
+          <thead><tr><th>Loại</th><th>Tên ứng dụng</th><th>Thời gian dùng</th></tr></thead>
+          <tbody id="apps-body"><tr><td colspan="3" class="muted">Đang tải...</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>🌐 Các trang web em đã ghé thăm</h3>
+        <table>
+          <thead><tr><th>Trạng thái</th><th>Địa chỉ</th><th>Chi tiết</th></tr></thead>
+          <tbody id="domains-body"><tr><td colspan="3" class="muted">Đang tải...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3>🛡️ Các lần lá chắn bảo vệ hoạt động</h3>
+        <table>
+          <thead><tr><th>Minh họa</th><th>Nội dung</th><th>Giải thích cho em</th></tr></thead>
+          <tbody id="blocked-body"><tr><td colspan="3" class="muted">Đang tải...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" style="margin-bottom:14px; overflow-x:auto;">
+        <h3>💬 Nhật ký thay đổi luật</h3>
+        <table>
+          <thead><tr><th>Lúc</th><th>Ai</th><th>Từ IP</th><th>Việc đã làm</th><th>Trước</th><th>Sau</th></tr></thead>
+          <tbody id="changes-body"><tr><td colspan="6" class="muted">Đang tải...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="privacy">
+      <h3 style="margin:0 0 6px;">🔒 Quyền riêng tư của em luôn được tôn trọng</h3>
+      <p style="margin:0; color:#334155; font-size:14px;">
+        Chỉ thống kê tên ứng dụng, tên trang web chính và tổng thời gian dùng máy. Không đọc tin nhắn, không lưu mật khẩu, không chụp màn hình.
+      </p>
+    </div>
+  </div>
+
+<script>
+  document.getElementById("notif-close").addEventListener("click", function () {
+    document.getElementById("notif-banner").classList.remove("show");
+  });
+
+ function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? String(iso) : d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+  }
+  function normDomain(s) {
+    return String(s || "").trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/^www\./, "");
+  }
+  function lookupReason(subject, appReasons, domainReasons) {
+    var s = String(subject || "").trim().toLowerCase();
+    if (!s) return "";
+    if (appReasons && (appReasons[s] || appReasons[s.replace(/\.exe$/, "")])) {
+      return String(appReasons[s] || appReasons[s.replace(/\.exe$/, "")]).trim();
+    }
+    var d = normDomain(s);
+    if (domainReasons) {
+      if (domainReasons[d]) return String(domainReasons[d]).trim();
+      for (var k in domainReasons) {
+        var kd = normDomain(k);
+        if (kd && (d === kd || d.endsWith("." + kd))) {
+          return String(domainReasons[k]).trim();
+        }
+      }
+    }
+    return "";
+  }
+  function showNotification(n) {
+    if (!n) return;
+    var banner = document.getElementById("notif-banner");
+    document.getElementById("notif-title").textContent = n.title || "Thông báo từ hệ thống";
+    document.getElementById("notif-msg").textContent = n.message || (n.reason ? ("Lý do: " + n.reason) : "");
+    banner.classList.add("show");
+  }
+  function renderChangeRow(c) {
+    var d = new Date(c.created_at);
+    var when = isNaN(d.getTime()) ? "-" : d.toLocaleString("vi-VN", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    var cells = [when, c.actor, c.ip, c.label, c.old_value, c.new_value];
+    return "<tr><td>" + cells.map(esc).join("</td><td>") + "</td></tr>";
+  }
+
+  async function refresh() {
+    var pill = document.getElementById("live-pill");
+    try {
+      var res = await fetch("/local-status", { cache: "no-store" });
+      if (!res.ok) { if (pill) pill.textContent = "Lỗi HTTP " + res.status; return; }
+      var d = await res.json();
+
+      var notifs = Array.isArray(d.notifications) ? d.notifications : (d.notification ? [d.notification] : []);
+      if (notifs.length) showNotification(notifs[notifs.length - 1]);
+
+      var childName = d.child_name || "Bé";
+      var host = d.hostname || "";
+      var usedMin = Number(d.used_minutes != null ? d.used_minutes : Math.floor((d.used_seconds || 0) / 60));
+      var remMin = Number(d.remaining_minutes != null ? d.remaining_minutes : Math.floor((d.remaining_seconds || 0) / 60));
+      var limitMin = Math.max(1, Number(d.daily_limit_minutes || 120));
+      var blkCnt = Number(d.blocked_count || 0);
+      var pct = Math.max(0, Math.min(100, Math.round((usedMin * 100) / limitMin)));
+
+      document.getElementById("hero-title").textContent = "Chào " + childName + (host ? " — " + host : "") + "! Hôm nay em đã dùng gì?";
+      document.getElementById("used-txt").textContent = usedMin + " phút";
+      document.getElementById("rem-txt").textContent = remMin + " / " + limitMin + " phút";
+      document.getElementById("blk-txt").textContent = blkCnt + " lần";
+      document.getElementById("pct-label").textContent = "Mức sử dụng trong ngày (" + pct + "%)";
+      document.getElementById("tip-label").textContent = pct >= 100 ? "⏰ Hết giờ rồi, nghỉ ngơi nhé!" : pct >= 80 ? "⚡ Sắp hết giờ, nhớ lưu bài nhé!" : "🌟 Nhớ giữ khoảng cách với màn hình nhé!";
+
+      var bar = document.getElementById("pct-bar");
+      bar.style.width = pct + "%";
+      bar.style.background = pct >= 90 ? "#ef4444" : (pct >= 75 ? "#f59e0b" : "#22c55e");
+
+      var srcTxt = d.stats_source === "server" ? "Realtime Server" : "Cục bộ";
+      if (pill) pill.textContent = d.is_online ? ("🟢 Trực tuyến (" + srcTxt + ")") : ("⚪ Ngoại tuyến (" + srcTxt + ")");
+
+      var apps = Array.isArray(d.top_apps) ? d.top_apps : [];
+      document.getElementById("apps-body").innerHTML = apps.length
+        ? apps.map(function (a) {
+            var m = Math.floor(Number(a.duration_sec || 0) / 60);
+            var extra = a.blocked_count ? ' <span class="badge b-warn">chặn ' + a.blocked_count + "</span>" : "";
+            return '<tr><td><span class="badge b-app">💻 App</span></td><td><strong>' + esc(a.name) + "</strong></td><td>" + (m > 0 ? "Khoảng " + m + " phút" : "Dưới 1 phút") + extra + "</td></tr>";
+          }).join("")
+        : '<tr><td colspan="3" class="muted">Chưa có ứng dụng nào được ghi nhận.</td></tr>';
+
+      var doms = Array.isArray(d.top_domains) ? d.top_domains : [];
+      document.getElementById("domains-body").innerHTML = doms.length
+        ? doms.map(function (x) {
+            var blk = Number(x.blocked_count || 0) > 0;
+            return '<tr><td><span class="badge ' + (blk ? "b-warn" : "b-ok") + '">' + (blk ? "🛡️ Tạm chặn" : "🌐 Hợp lệ") + "</span></td><td><strong>" + esc(x.domain) + "</strong></td><td>" + (blk ? "Đã chặn " + x.blocked_count + " lần" : (x.query_count || 0) + " lượt") + "</td></tr>";
+          }).join("")
+        : '<tr><td colspan="3" class="muted">Chưa có trang web nào được ghi nhận.</td></tr>';
+
+      var appReasons = d.app_reasons || {};
+      var domainReasons = d.domain_reasons || {};
+      var blks = Array.isArray(d.blocked_events) ? d.blocked_events : [];
+      document.getElementById("blocked-body").innerHTML = blks.length
+        ? blks.map(function (b) {
+            var customReason = String((b && b.reason) || "").trim() || lookupReason(b.subject, appReasons, domainReasons);
+            var reasonHtml = customReason
+              ? ("Lý do của ba mẹ: <strong>" + esc(customReason) + "</strong>")
+              : esc(b.type === "blocked_domain" ? "Trang web này đang tạm nghỉ theo quy định của ba mẹ"
+                : (b.type === "locked" ? "Đã hết giờ dùng máy hôm nay, em nghỉ mắt nhé" : "Ứng dụng này chưa được mở trong lúc này"));
+            return '<tr><td><span class="badge b-blk">⛔ Chặn</span></td><td><strong>' + esc(b.subject) + "</strong></td><td>" + reasonHtml + "</td></tr>";
+          }).join("")
+        : '<tr><td colspan="3" class="muted">Tuyệt vời! Hôm nay em không mở trang web hay ứng dụng bị chặn nào.</td></tr>';
+
+      var changes = Array.isArray(d.parent_changes) ? d.parent_changes : [];
+      document.getElementById("changes-body").innerHTML = changes.length
+        ? changes.map(renderChangeRow).join("")
+        : '<tr><td colspan="6" class="muted">Chưa có thay đổi nào.</td></tr>';
+    } catch (err) {
+      if (pill) pill.textContent = "Lỗi JS: " + (err && err.message ? err.message : err);
+    }
+  }
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>

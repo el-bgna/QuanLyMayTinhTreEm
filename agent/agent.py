@@ -1,0 +1,1115 @@
+import argparse
+import atexit
+import ctypes
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+from urllib.parse import urlencode
+import urllib.request
+import uuid
+
+from app_blocker import AppBlocker
+from dns_proxy import LocalDNSProxy
+
+try:
+    import websocket
+except ImportError:
+    websocket = None
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+DNS_BACKUP_PATH = BASE_DIR / f"dns_backup_{os.getpid()}.json"
+HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
+HOSTS_MARKER_START = "# >>> OGK-AGENT BLOCK START >>>"
+HOSTS_MARKER_END = "# <<< OGK-AGENT BLOCK END <<<"
+DEFAULT_TIMEUP_APPS = ["chrome.exe", "msedge.exe", "cockcoc.exe", "firefox.exe", "notepad.exe"]
+IDLE_LIMIT_SEC = 300.0
+FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
+WARN_THRESHOLDS_SEC = (600, 300, 60)
+GRACE_PERIOD_SEC = 60.0
+LOCK_COOLDOWN_SEC = 10.0
+MAX_EVENTS_PER_BATCH = 50
+POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
+STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
+
+_DNS_RESTORE_LOCK = threading.Lock()
+_DNS_RESTORED_ONCE = False
+_LAST_POPUP_AT: dict[str, float] = {}
+_LAST_HOSTS_SIGNATURE: tuple[str, ...] | None = None
+_CONFIG_SAVE_LOCK = threading.Lock()
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def safe_log(msg: str) -> None:
+    try:
+        sys.stdout.write(msg + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def get_idle_seconds() -> float:
+    if os.name != "nt":
+        return 0.0
+    try:
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick_now = ctypes.windll.kernel32.GetTickCount64()
+        elapsed_ms = (tick_now - info.dwTime) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return 0.0
+
+
+def utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def is_allowed_by_schedule(schedule_7x48, now_dt=None):
+    if not isinstance(schedule_7x48, dict) or not schedule_7x48:
+        return True
+    dt = now_dt or datetime.now()
+    slots = schedule_7x48.get(str(dt.weekday()))
+    if not isinstance(slots, list) or len(slots) != 48:
+        return True
+    slot_idx = dt.hour * 2 + (1 if dt.minute >= 30 else 0)
+    return bool(slots[slot_idx])
+
+
+def today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def load_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    with _CONFIG_SAVE_LOCK:
+        raw = json.dumps(cfg, indent=2, ensure_ascii=False)
+        tmp_path = CONFIG_PATH.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp_path.write_text(raw, encoding="utf-8")
+            os.replace(tmp_path, CONFIG_PATH)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                CONFIG_PATH.write_text(raw, encoding="utf-8")
+            except Exception:
+                pass
+
+
+def cleanup_stale_dns_backups() -> None:
+    for p in BASE_DIR.glob("dns_backup_*.json"):
+        if p == DNS_BACKUP_PATH:
+            continue
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _run_ps(cmd: str, timeout: int = 8) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _dns_selftest(host: str = "127.0.0.1", port: int = 53) -> bool:
+    pkt = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+    for _ in range(3):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.0)
+                s.sendto(pkt, (host, port))
+                data, _ = s.recvfrom(512)
+                if len(data) >= 12:
+                    return True
+        except Exception:
+            time.sleep(0.25)
+    return False
+
+
+def discover_system_dns_upstreams() -> list[tuple[str, int]]:
+    upstreams: list[tuple[str, int]] = []
+    if os.name != "nt":
+        return upstreams
+    try:
+        proc = _run_ps("Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {$_.ServerAddresses.Count -gt 0} | Select-Object -ExpandProperty ServerAddresses")
+        for line in proc.stdout.splitlines():
+            ip = line.strip()
+            if ip and ip not in ("127.0.0.1", "0.0.0.0") and (ip, 53) not in upstreams:
+                upstreams.append((ip, 53))
+    except Exception:
+        pass
+    return upstreams
+
+
+def apply_system_dns_capture(listen_ip: str = "127.0.0.1") -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        ps_get = (
+            "$gw = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -ExpandProperty InterfaceIndex -Unique; "
+            "$nics = Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and $gw -contains $_.ifIndex}; "
+            "$nics | ForEach-Object { $dns = (Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4).ServerAddresses; "
+            "[PSCustomObject]@{Alias=$_.Name; Index=$_.ifIndex; Dns=$dns} } | ConvertTo-Json -Compress"
+        )
+        proc = _run_ps(ps_get)
+        raw = proc.stdout.strip()
+        if not raw:
+            return False
+        items = json.loads(raw)
+        if isinstance(items, dict):
+            items = [items]
+        backup: dict[str, list[str]] = {}
+        changed_aliases: list[str] = []
+        for item in items:
+            alias = str(item.get("Alias") or "").strip()
+            idx = item.get("Index")
+            if not alias or idx is None:
+                continue
+            cur_dns = item.get("Dns") or []
+            if isinstance(cur_dns, str):
+                cur_dns = [cur_dns]
+            old_servers = [str(s).strip() for s in cur_dns if str(s).strip() and str(s).strip() != listen_ip]
+            if old_servers:
+                backup[alias] = old_servers
+            res = _run_ps(
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '{listen_ip}'; "
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ResetServerAddresses -AddressFamily IPv6"
+            )
+            if res.returncode == 0:
+                changed_aliases.append(alias)
+        if not changed_aliases:
+            return False
+        DNS_BACKUP_PATH.write_text(json.dumps(backup, indent=2, ensure_ascii=False), encoding="utf-8")
+        subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
+        return True
+    except Exception:
+        return False
+
+
+def restore_system_dns() -> None:
+    if os.name != "nt":
+        return
+    with _DNS_RESTORE_LOCK:
+        global _DNS_RESTORED_ONCE
+        if _DNS_RESTORED_ONCE:
+            return
+        _DNS_RESTORED_ONCE = True
+    try:
+        if not DNS_BACKUP_PATH.exists():
+            return
+        backup = json.loads(DNS_BACKUP_PATH.read_text(encoding="utf-8"))
+        if isinstance(backup, dict):
+            for alias, servers in backup.items():
+                clean = [str(s).strip() for s in (servers or []) if str(s).strip() and str(s).strip() != "127.0.0.1"]
+                ps_cmd = (
+                    f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ResetServerAddresses"
+                    if not clean
+                    else f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses @({','.join(repr(s) for s in clean)})"
+                )
+                _run_ps(ps_cmd)
+        subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
+        DNS_BACKUP_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def disable_browser_doh_policies() -> None:
+    if os.name != "nt" or winreg is None:
+        return
+    for subkey in (
+        r"SOFTWARE\Policies\Microsoft\Edge",
+        r"SOFTWARE\Policies\Google\Chrome",
+        r"SOFTWARE\Policies\CocCoc\Browser",
+    ):
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, "DnsOverHttpsMode", 0, winreg.REG_SZ, "off")
+        except Exception:
+            pass
+
+
+def api_request(url: str, method: str = "GET", payload: dict | None = None, token: str | None = None, timeout: float = 4.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Accept", "application/json")
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token.strip()}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def enroll_device(server_url: str, enroll_code: str) -> dict:
+    res = api_request(
+        f"{server_url.rstrip('/')}/enroll",
+        method="POST",
+        payload={
+            "enroll_code": enroll_code.strip().upper(),
+            "hostname": socket.gethostname() or "win11-client",
+            "os_version": f"{platform.system()} {platform.release()}",
+            "agent_version": "0.3.4",
+        },
+        timeout=8.0,
+    )
+    return res if isinstance(res, dict) else {}
+
+
+def _normalize_domain(raw: str) -> str:
+    d = raw.strip().lower()
+    d = re.sub(r"^https?://", "", d)
+    d = d.split("/")[0].split("?")[0].split("#")[0].strip(".")
+    if d.startswith("www."):
+        d = d[4:]
+    return d
+
+
+def compute_policy_signature(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
+    clean_domains = sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)})
+    raw = f"{device_id}:{int(version)}:{int(daily_limit)}:{','.join(clean_domains)}".encode("utf-8")
+    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+def verify_and_accept_policy(policy: dict, device_id: str, current_version: int, enqueue_event_fn) -> tuple[bool, str]:
+    ver = int(policy.get("policy_version", current_version))
+    if ver < int(current_version):
+        enqueue_event_fn("policy_rollback_rejected", device_id, detail={"received_version": ver, "current_version": current_version})
+        return False, "rollback_rejected"
+    limit_min = int(policy.get("daily_limit_minutes", 120))
+    domains = list(policy.get("blocked_domains") or [])
+    sig = str(policy.get("signature") or "").strip().lower()
+    expected = compute_policy_signature(device_id, ver, limit_min, domains)
+    if not sig or (sig.startswith("dev_sig_") and not STRICT_HMAC):
+        return True, "dev_fallback"
+    if not hmac.compare_digest(expected, sig):
+        enqueue_event_fn("policy_tamper_rejected", device_id, detail={"received_version": ver, "signature_prefix": sig[:10]})
+        return False, "invalid_hmac"
+    return True, "verified"
+
+
+class AgentWSClient:
+    def __init__(self, server_url: str, device_id: str, token: str, on_cmd):
+        ws_base = server_url.replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
+        self.url = f"{ws_base}/ws/agent/{device_id}?{urlencode({'token': token})}"
+        self.device_id = device_id
+        self.on_cmd = on_cmd
+        self._stop = threading.Event()
+        self._ws = None
+        self._thread: threading.Thread | None = None
+
+    def send_ack(self, cmd_id: str, action: str, sent_at_utc: str | None, status: str = "ok") -> None:
+        if self._ws is None:
+            return
+        try:
+            self._ws.send(json.dumps({"type": "ack", "cmd_id": cmd_id, "action": action, "sent_at_utc": sent_at_utc, "status": status}))
+        except Exception:
+            pass
+
+    def _on_message(self, _ws, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            return
+        if msg.get("type") != "cmd":
+            return
+        cmd_id = str(msg.get("cmd_id") or "")
+        action = str(msg.get("action") or "")
+        sent_at_utc = msg.get("sent_at_utc")
+        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+        self.on_cmd(action, payload)
+        if cmd_id:
+            self.send_ack(cmd_id, action, sent_at_utc, "executed")
+
+    def _loop(self) -> None:
+        if websocket is None:
+            return
+        delay = 1.0
+        while not self._stop.is_set():
+            try:
+                ws = websocket.WebSocketApp(self.url, on_message=self._on_message)
+                self._ws = ws
+                ws.run_forever(ping_interval=15, ping_timeout=10)
+            except Exception:
+                pass
+            finally:
+                self._ws = None
+            if self._stop.is_set():
+                break
+            time.sleep(delay)
+            delay = min(delay * 1.5, 4.0)
+
+    def start(self) -> None:
+        if websocket is None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+
+
+def _resolve_domain_ips(domains: list[str]) -> list[str]:
+    ips: set[str] = set()
+    targets: set[str] = set()
+    for d in domains:
+        targets.add(d)
+        targets.add(f"www.{d}")
+    for host in targets:
+        try:
+            for info in socket.getaddrinfo(host, None):
+                ip = info[4][0]
+                if ip and ip not in ("127.0.0.1", "::1", "0.0.0.0"):
+                    ips.add(ip)
+        except Exception:
+            pass
+    return sorted(ips)
+
+
+def _sync_firewall_block(domains: list[str]) -> None:
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(
+            ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE_NAME}"],
+            capture_output=True, text=True, timeout=6,
+        )
+        if not domains:
+            return
+        ips = _resolve_domain_ips(domains)
+        for idx in range(0, len(ips), 150):
+            chunk = ",".join(ips[idx:idx + 150])
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE_NAME}", "dir=out", "action=block", f"remoteip={chunk}", "enable=yes"],
+                capture_output=True, text=True, timeout=6,
+            )
+    except Exception:
+        pass
+
+
+def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
+    global _LAST_HOSTS_SIGNATURE
+    if os.name != "nt" or not HOSTS_PATH.exists():
+        return False
+    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}))
+    if not force and domains == _LAST_HOSTS_SIGNATURE:
+        return True
+    try:
+        lines = HOSTS_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+        cleaned, skip = [], False
+        for line in lines:
+            if line.strip() == HOSTS_MARKER_START:
+                skip = True
+                continue
+            if line.strip() == HOSTS_MARKER_END:
+                skip = False
+                continue
+            if not skip:
+                cleaned.append(line)
+        if domains:
+            cleaned.append(HOSTS_MARKER_START)
+            for domain in domains:
+                for h in (domain, f"www.{domain}"):
+                    cleaned.append(f"127.0.0.1 {h}")
+                    cleaned.append(f"::1 {h}")
+            cleaned.append(HOSTS_MARKER_END)
+        HOSTS_PATH.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+        _LAST_HOSTS_SIGNATURE = domains
+        threading.Thread(target=_sync_firewall_block, args=(list(domains),), daemon=True).start()
+        subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+def show_transparent_block_popup(title: str, message: str, key: str = "") -> None:
+    if os.name != "nt":
+        return
+    now = time.monotonic()
+    if key and (now - _LAST_POPUP_AT.get(key, 0.0) < 8.0):
+        return
+    if key:
+        _LAST_POPUP_AT[key] = now
+
+    def _worker() -> None:
+        safe_log(f"[agent][POPUP] {title}")
+        try:
+            flags = 0x00000030 | 0x00010000 | 0x00040000
+            ctypes.windll.user32.MessageBoxW(None, message, title, flags)
+        except Exception as exc:
+            safe_log(f"[agent][POPUP_ERR] {exc}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def enforce_blocked_apps_legacy(blocked_apps: list[str]) -> list[str]:
+    if os.name != "nt" or not blocked_apps:
+        return []
+    targets = {app.strip().lower() for app in blocked_apps if app.strip()}
+    killed: list[str] = []
+    try:
+        proc = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4)
+        running = {p[0].lower() for row in proc.stdout.splitlines() for p in [[x.strip('"') for x in row.split('","')]] if p and p[0]}
+        for target in targets:
+            exe = target if target.endswith(".exe") else f"{target}.exe"
+            if exe in running and subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True, text=True, timeout=3).returncode == 0:
+                killed.append(exe)
+    except Exception:
+        pass
+    return killed
+
+
+def send_events(server_url: str, device_id: str, token: str, events: list[dict]) -> bool:
+    if not events:
+        return True
+    try:
+        api_request(f"{server_url.rstrip('/')}/events", method="POST", payload={"device_id": device_id, "events": events}, token=token, timeout=3.0)
+        return True
+    except Exception as exc:
+        safe_log(f"[agent] Loi gui events: {exc}")
+        return False
+
+
+def send_access_request(server_url: str, device_id: str, token: str, request_type: str, target: str, reason: str) -> dict:
+    res = api_request(
+        f"{server_url.rstrip('/')}/requests",
+        method="POST",
+        payload={"device_id": device_id, "request_type": request_type, "target": target, "reason": reason},
+        token=token,
+        timeout=5.0,
+    )
+    return res if isinstance(res, dict) else {}
+
+
+def _normalize_learned_map(raw_map: object, blocked_names) -> dict[str, list[str]]:
+    allowed = {str(n or "").strip().lower() for n in blocked_names if str(n or "").strip()}
+    cleaned: dict[str, set[str]] = {}
+    if isinstance(raw_map, dict):
+        for k, vals in raw_map.items():
+            key = str(k or "").strip().lower()
+            if key in allowed:
+                hs = {str(h or "").strip().lower() for h in (vals or []) if str(h or "").strip()}
+                if hs:
+                    cleaned[key] = hs
+    return {k: sorted(v) for k, v in sorted(cleaned.items()) if v}
+
+
+def _format_warn_label(mark_sec: int) -> str:
+    return f"{mark_sec // 60} phút" if mark_sec >= 60 and mark_sec % 60 == 0 else f"{mark_sec} giây"
+
+
+class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str) -> ThreadingLocalHTTPServer:
+    class LocalHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def do_OPTIONS(self):
+            try:
+                self.send_response(204); self._send_cors_headers(); self.end_headers()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
+
+        def do_GET(self):
+            try:
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path == "/extension-config":
+                    with cfg_lock:
+                        pol_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+                        dom_reasons = cfg.get("domain_reasons") if isinstance(cfg.get("domain_reasons"), dict) else {}
+                        if not dom_reasons and isinstance(pol_obj.get("domain_reasons"), dict):
+                            dom_reasons = pol_obj.get("domain_reasons")
+                        payload = {
+                            "ok": True,
+                            "serverUrl": str(cfg.get("server_url") or server_url).rstrip("/"),
+                            "deviceId": str(cfg.get("device_id") or device_id),
+                            "deviceToken": str(cfg.get("device_token") or token),
+                            "enabled": True,
+                            "blockedDomains": list(pol_obj.get("blocked_domains") or []),
+                            "domainReasons": dom_reasons,
+                        }
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200); self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    return
+
+                if clean_path in {"/child-view", "/child-view.html"}:
+                    view_path = BASE_DIR / "child_local_view.html"
+                    if not view_path.exists():
+                        self.send_response(404); self.end_headers(); return
+                    body = view_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    return
+
+                if clean_path == "/local-status":
+                    with cfg_lock:
+                        policy_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+                        limit_min = int(policy_obj.get("daily_limit_minutes", 120))
+                        used_sec = int(cfg.get("used_seconds", 0))
+                        rem_sec = max(0, limit_min * 60 - used_sec)
+                        pending_notifs = list(state_ref.get("pending_notifications", []))
+                        state_ref["pending_notifications"] = []
+                        remote = state_ref.get("remote_summary") if isinstance(state_ref.get("remote_summary"), dict) else {}
+                        stats = remote.get("stats") if isinstance(remote.get("stats"), dict) else {}
+                        blocked_summary = stats.get("blocked_summary") if isinstance(stats.get("blocked_summary"), dict) else {}
+                        app_reasons = cfg.get("app_reasons") if isinstance(cfg.get("app_reasons"), dict) else {}
+                        domain_reasons = cfg.get("domain_reasons") if isinstance(cfg.get("domain_reasons"), dict) else {}
+                        enriched_blocked = []
+                        for ev in list(remote.get("blocked_events") or []):
+                            if not isinstance(ev, dict):
+                                continue
+                            item = dict(ev)
+                            subj = str(item.get("subject") or "").strip()
+                            if not str(item.get("reason") or "").strip():
+                                item["reason"] = (
+                                    app_reasons.get(subj.lower())
+                                    or domain_reasons.get(_normalize_domain(subj))
+                                    or domain_reasons.get(subj.lower())
+                                    or ""
+                                )
+                            enriched_blocked.append(item)
+                        blocked_items = (
+                            [{"type": "app", "name": k, "reason": v} for k, v in app_reasons.items()]
+                            + [{"type": "domain", "name": k, "reason": v} for k, v in domain_reasons.items()]
+                        )
+                        payload = {
+                            "child_name": remote.get("child_name") or cfg.get("child_name") or "Bé",
+                            "hostname": remote.get("hostname") or (socket.gethostname() or "win11-client"),
+                            "remaining_seconds": rem_sec,
+                            "used_seconds": used_sec,
+                            "remaining_minutes": rem_sec // 60,
+                            "used_minutes": used_sec // 60,
+                            "daily_limit_minutes": limit_min,
+                            "blocked_count": int(blocked_summary.get("total", 0)),
+                            "top_apps": stats.get("top_apps") or [],
+                            "top_domains": stats.get("top_domains") or [],
+                            "blocked_events": enriched_blocked,
+                            "blocked_items": blocked_items,
+                            "app_reasons": app_reasons,
+                            "domain_reasons": domain_reasons,
+                            "parent_changes": remote.get("parent_changes") or [],
+                            "stats_source": "server" if remote else "local",
+                            "is_online": bool(state_ref.get("is_online", False)),
+                            "is_paused": bool(state_ref.get("is_paused", False)),
+                            "recent_usage": list(state_ref.get("recent_usage", []))[-15:],
+                            "notifications": pending_notifs,
+                            "notification": pending_notifs[0] if pending_notifs else None,
+                        }
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200); self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                else:
+                    self.send_response(404); self.end_headers()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
+
+        def do_POST(self):
+            try:
+                if self.path == "/child-request":
+                    length = int(self.headers.get("Content-Length", 0))
+                    data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    subject_raw = str(data.get("subject") or "").strip()
+                    reason_raw = str(data.get("reason") or "").strip()
+                    is_extra = subject_raw.startswith("extra_time_") or data.get("type") == "extend_time"
+                    req_type = "extend_time" if is_extra else "unblock_target"
+                    target_val = f"+{int(data.get('requested_minutes') or 15)}m" if is_extra else subject_raw
+                    sent_ok = False
+                    try:
+                        send_access_request(server_url, device_id, token, req_type, target_val, reason_raw)
+                        sent_ok = True
+                    except Exception:
+                        pass
+                    snapshot = None
+                    with cfg_lock:
+                        enqueue_event_fn("unlock_request", target_val[:120], 0)
+                        snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
+                    if snapshot is not None:
+                        threading.Thread(target=save_cfg_fn, args=(snapshot,), daemon=True).start()
+                    body = json.dumps({"ok": True, "sent_request": sent_ok}).encode("utf-8")
+                    self.send_response(200); self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                else:
+                    self.send_response(404); self.end_headers()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
+
+    server = ThreadingLocalHTTPServer(("127.0.0.1", 8765), LocalHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
+    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
+    parser.add_argument("--enroll-code", default="")
+    parser.add_argument("--interval", type=int, default=3)
+    parser.add_argument("--request-time", type=int, default=0)
+    parser.add_argument("--reason", default="Em can them thoi gian hoan thanh bai tap")
+    parser.add_argument("--no-popup", action="store_true")
+    parser.add_argument("--capture-dns", action="store_true")
+    parser.add_argument("--no-capture-dns", action="store_true")
+    args = parser.parse_args()
+
+    cleanup_stale_dns_backups()
+    atexit.register(restore_system_dns)
+
+    cfg = load_config()
+    server_url = args.server.rstrip("/")
+
+    if args.enroll_code or not cfg.get("device_token"):
+        code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
+        res = enroll_device(server_url, code)
+        cfg = {
+            "server_url": server_url,
+            "device_id": res["device_id"],
+            "device_token": res["device_token"],
+            "child_name": res.get("child_name", ""),
+            "policy_version": res.get("policy_version", 1),
+            "policy": {"daily_limit_minutes": 120, "blocked_domains": [], "blocked_apps": [], "safesearch_enabled": True},
+            "domain_reasons": {},
+            "app_reasons": {},
+            "learned_app_map": {},
+            "learned_app_hashes": [],
+            "usage_date": today_str(),
+            "used_seconds": 0,
+            "usage_by_date": {},
+            "offline_queue": [],
+            "notified_request_ids": [],
+            "last_wipe_nonce": None,
+            "last_bonus_until": None,
+            "last_bonus_epoch": 0,
+        }
+        save_config(cfg)
+
+    cfg["server_url"] = server_url
+    cfg.setdefault("domain_reasons", {})
+    cfg.setdefault("app_reasons", {})
+    cfg.setdefault("offline_queue", [])
+    cfg.setdefault("usage_by_date", {})
+    cfg.setdefault("notified_request_ids", [])
+    cfg.setdefault("learned_app_map", {})
+    cfg.setdefault("learned_app_hashes", [])
+    cfg.setdefault("last_bonus_epoch", 0)
+
+    current_day = today_str()
+    cfg["usage_date"] = current_day
+    cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, cfg.get("used_seconds", 0)))
+    device_id = cfg["device_id"]
+    token = cfg["device_token"]
+
+    if args.request_time > 0:
+        send_access_request(server_url, device_id, token, "extend_time", f"+{args.request_time}m", args.reason)
+        return
+
+    cfg_lock = threading.Lock()
+    state_ref = {
+        "is_online": False, "is_paused": False, "recent_usage": [], "pending_notifications": [],
+        "remote_summary": {}, "last_summary_mono": 0.0, "force_sync": False, "reset_warnings": False,
+        "force_locked": False, "bonus_until_mono": 0.0, "active_bonus_epoch": 0, "last_lock_mono": 0.0,
+    }
+
+    init_pol = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+    init_blocked_names = init_pol.get("blocked_apps", []) or []
+    init_learned_map = _normalize_learned_map(cfg.get("learned_app_map"), init_blocked_names)
+    app_blocker = AppBlocker(
+        blocked_names=init_blocked_names,
+        blocked_sha256=init_pol.get("blocked_app_hashes") or [],
+        learned_map=init_learned_map,
+        allowed_sha256=init_pol.get("allowed_app_hashes") or [],
+        policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
+    )
+
+    def enqueue_event(event_type: str, target: str, duration_sec: int = 0, detail: dict | None = None) -> None:
+        cfg.setdefault("offline_queue", []).append({
+            "idempotency_key": f"{event_type}-{device_id}-{today_str()}-{uuid.uuid4().hex[:12]}",
+            "event_type": event_type, "target": target, "occurred_at": utcnow_iso(),
+            "detail": detail if detail is not None else {"duration_sec": duration_sec},
+        })
+
+    def on_dns_event(ev_type: str, domain: str) -> None:
+        if domain.strip().lower().rstrip(".") != "example.com":
+            with cfg_lock:
+                enqueue_event(ev_type, domain, duration_sec=0)
+
+    dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
+    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
+    threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
+    dns_proxy.start()
+
+    if bool(args.capture_dns) and not bool(args.no_capture_dns):
+        disable_browser_doh_policies()
+        if _dns_selftest("127.0.0.1", 53):
+            apply_system_dns_capture("127.0.0.1")
+
+    stop_workers = threading.Event()
+    last_cfg_save_mono = time.monotonic()
+
+    def flush_config_locked() -> None:
+        nonlocal last_cfg_save_mono
+        snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
+        last_cfg_save_mono = time.monotonic()
+        threading.Thread(target=save_config, args=(snapshot,), daemon=True).start()
+
+    def trigger_hosts_async(domains: list[str]) -> None:
+        threading.Thread(target=apply_hosts_block, args=(domains, False), daemon=True).start()
+
+    def _clear_bonus_state() -> None:
+        state_ref["bonus_until_mono"] = 0.0
+        state_ref["active_bonus_epoch"] = 0
+        cfg.pop("last_bonus_until", None)
+        cfg["last_bonus_epoch"] = 0
+
+    def handle_ws_cmd(action: str, payload: dict) -> None:
+        snapshot = None
+        day_key = today_str()
+        with cfg_lock:
+            if action == "sync_policy":
+                _clear_bonus_state()
+                state_ref["force_locked"] = False
+                state_ref["force_sync"] = True
+                state_ref["reset_warnings"] = True
+            elif action == "lock_now":
+                _clear_bonus_state()
+                state_ref["force_locked"] = True
+                threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
+                if os.name == "nt":
+                    threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
+            elif action == "unlock_now":
+                _clear_bonus_state()
+                state_ref["force_locked"] = False
+                state_ref["force_sync"] = True
+                state_ref["reset_warnings"] = True
+                cfg["used_seconds"] = 0
+                cfg.setdefault("usage_by_date", {})[day_key] = 0
+                enqueue_event("override_granted", "parent_unlock_now", 0, {"action": "unlock_now"})
+                snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
+            elif action == "add_15m":
+                mins = max(1, min(int(payload.get("minutes", 15) or 15), 120))
+                _clear_bonus_state()
+                state_ref["force_locked"] = False
+                state_ref["force_sync"] = True
+                state_ref["reset_warnings"] = True
+                cur_used = int(cfg.get("used_seconds", 0))
+                new_used = max(0, cur_used - mins * 60)
+                cfg["used_seconds"] = new_used
+                cfg.setdefault("usage_by_date", {})[day_key] = new_used
+                enqueue_event("override_granted", "parent_add_15m", mins * 60, {"minutes": mins})
+                snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
+        if snapshot is not None:
+            threading.Thread(target=save_config, args=(snapshot,), daemon=True).start()
+
+    ws_client = AgentWSClient(server_url, device_id, token, handle_ws_cmd)
+    ws_client.start()
+
+    def on_app_blocked(decision, terminated: bool) -> None:
+        proc_key = (decision.process_name or "").strip().lower()
+        with cfg_lock:
+            app_reasons = cfg.get("app_reasons") if isinstance(cfg.get("app_reasons"), dict) else {}
+            custom_reason = (
+                str(app_reasons.get(proc_key) or "").strip()
+                or str(app_reasons.get(proc_key.removesuffix(".exe")) or "").strip()
+            )
+            state_ref.setdefault("pending_notifications", []).append({
+                "id": f"appblock-{decision.pid}-{int(time.time())}",
+                "title": "Ứng dụng tạm dừng theo luật gia đình",
+                "message": f"Ứng dụng: {decision.process_name}\nLý do: {custom_reason or decision.reason}",
+                "reason": custom_reason or decision.reason,
+            })
+        reason_text = custom_reason or decision.reason
+        title = "Ứng dụng tạm dừng theo luật gia đình"
+        msg = (
+            f"Ứng dụng: {decision.process_name}\n"
+            f"Lý do: {reason_text}\n"
+            f"Nguồn luật: {decision.policy_source}\n"
+            f"Trạng thái: {'Đã dừng' if terminated else 'Không dừng được'}"
+        )
+        safe_log(f"[agent][BLOCK_APP] {decision.process_name} | reason={reason_text} | terminated={terminated}")
+        if not args.no_popup:
+            show_transparent_block_popup(title, msg, key=proc_key)
+
+    local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
+
+    def heartbeat_worker() -> None:
+        first_sync_done = False
+        while not stop_workers.is_set():
+            with cfg_lock:
+                current_ver = int(cfg.get("policy_version", 1))
+                used_now = int(cfg.get("used_seconds", 0))
+                is_idle_now = bool(state_ref.get("is_paused", False))
+                force_sync_now = bool(state_ref.get("force_sync", False))
+
+            online = False
+            fetched_policy = None
+            hb_latest_ver = current_ver
+            hb_force_locked = None
+            try:
+                hb = api_request(
+                    f"{server_url}/heartbeat",
+                    method="POST",
+                    payload={
+                        "device_id": device_id,
+                        "policy_version": current_ver,
+                        "uptime_sec": used_now,
+                        "agent_status": "running",
+                        "is_idle": is_idle_now,
+                    },
+                    token=token,
+                    timeout=2.5,
+                )
+                online = True
+                if isinstance(hb, dict):
+                    if "force_locked" in hb:
+                        hb_force_locked = bool(hb.get("force_locked"))
+                    hb_latest_ver = int(hb.get("latest_policy_version", current_ver))
+                    need_sync = bool(hb.get("need_sync"))
+                    if need_sync or hb_latest_ver != current_ver or not first_sync_done or force_sync_now:
+                        pol_resp = api_request(f"{server_url}/policy/{device_id}", method="GET", timeout=2.5)
+                        if isinstance(pol_resp, dict):
+                            fetched_policy = pol_resp
+                safe_log(f"[agent] Heartbeat OK | v={current_ver}->{hb_latest_ver} | used={used_now // 60}m")
+            except urllib.error.HTTPError as exc:
+                safe_log(f"[agent] Heartbeat HTTP {exc.code}: {exc.reason}")
+            except Exception as exc:
+                safe_log(f"[agent] Heartbeat loi: {exc}")
+
+            remote_summary = None
+            if online and (time.monotonic() - float(state_ref.get("last_summary_mono", 0.0)) >= 5.0):
+                try:
+                    summary = api_request(f"{server_url}/child-summary/{device_id}", method="GET", token=token, timeout=2.5)
+                    if isinstance(summary, dict):
+                        remote_summary = summary
+                except Exception:
+                    pass
+
+            domains_to_apply: list[str] | None = None
+            with cfg_lock:
+                state_ref["is_online"] = online
+                if hb_force_locked is not None:
+                    state_ref["force_locked"] = hb_force_locked
+                if remote_summary is not None:
+                    state_ref["last_summary_mono"] = time.monotonic()
+                    state_ref["remote_summary"] = remote_summary
+                if isinstance(fetched_policy, dict):
+                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event)
+                    if ok_pol:
+                        cfg["policy"] = fetched_policy
+                        cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))
+                        dom_reasons_pol = fetched_policy.get("domain_reasons") if isinstance(fetched_policy.get("domain_reasons"), dict) else {}
+                        app_reasons_pol = fetched_policy.get("app_reasons") if isinstance(fetched_policy.get("app_reasons"), dict) else {}
+                        cfg["domain_reasons"] = {_normalize_domain(k): str(v).strip() for k, v in dom_reasons_pol.items() if _normalize_domain(k)}
+                        cfg["app_reasons"] = {str(k).strip().lower(): str(v).strip() for k, v in app_reasons_pol.items() if str(k).strip()}
+                        domains_to_apply = list(fetched_policy.get("blocked_domains") or [])
+                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)))
+                        first_sync_done = True
+                        state_ref["force_sync"] = False
+                        flush_config_locked()
+
+            if domains_to_apply is not None:
+                trigger_hosts_async(domains_to_apply)
+
+            stop_workers.wait(max(2, args.interval))
+
+    def event_sender_worker() -> None:
+        while not stop_workers.is_set():
+            batch: list[dict] = []
+            with cfg_lock:
+                queue = cfg.get("offline_queue") or []
+                if queue:
+                    batch = [dict(e) for e in queue[:MAX_EVENTS_PER_BATCH]]
+            if batch and send_events(server_url, device_id, token, batch):
+                sent_keys = {e.get("idempotency_key") for e in batch}
+                with cfg_lock:
+                    before = len(cfg.get("offline_queue") or [])
+                    cfg["offline_queue"] = [e for e in (cfg.get("offline_queue") or []) if e.get("idempotency_key") not in sent_keys]
+                    if len(cfg["offline_queue"]) != before:
+                        flush_config_locked()
+            stop_workers.wait(2.0)
+
+    threading.Thread(target=heartbeat_worker, daemon=True).start()
+    threading.Thread(target=event_sender_worker, daemon=True).start()
+
+    last_tick = time.monotonic()
+    grace_started_mono: float | None = None
+    warned_marks: set[int] = set()
+    warned_day = today_str()
+    last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
+
+    try:
+        while True:
+            now_mono = time.monotonic()
+            elapsed = max(0, int(now_mono - last_tick))
+            last_tick = now_mono
+
+            idle_sec = get_idle_seconds()
+            is_idle = idle_sec > IDLE_LIMIT_SEC
+
+            with cfg_lock:
+                today_key = today_str()
+                if today_key != warned_day:
+                    warned_day = today_key
+                    warned_marks.clear()
+                    grace_started_mono = None
+                if state_ref.get("reset_warnings"):
+                    state_ref["reset_warnings"] = False
+                    warned_marks.clear()
+                    grace_started_mono = None
+
+                state_ref["is_paused"] = is_idle
+                if not is_idle:
+                    cfg["used_seconds"] = int(cfg.get("used_seconds", 0)) + elapsed
+                    cfg["usage_by_date"][today_key] = cfg["used_seconds"]
+
+                pol = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+                blocked_names = list(pol.get("blocked_apps", []) or [])
+                blocked_sha256 = list(pol.get("blocked_app_hashes") or [])
+                learned_map = _normalize_learned_map(cfg.get("learned_app_map"), blocked_names)
+                allowed_sha256 = list(pol.get("allowed_app_hashes") or [])
+                policy_source = f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})"
+
+                limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
+                used_seconds = int(cfg["used_seconds"])
+                schedule_7x48 = pol.get("schedule_7x48")
+                force_locked = bool(state_ref.get("force_locked", False))
+                should_flush_now = now_mono - last_cfg_save_mono >= 30.0
+                if should_flush_now:
+                    flush_config_locked()
+
+            # Chạy AppBlocker ngoài cfg_lock để không chặn heartbeat/WS
+            app_blocker.update_policy(
+                blocked_names=blocked_names,
+                blocked_sha256=blocked_sha256,
+                learned_map=learned_map,
+                allowed_sha256=allowed_sha256,
+                policy_source=policy_source,
+            )
+            blocker_results = app_blocker.enforce_once(notify_callback=on_app_blocked)
+
+            schedule_ok = is_allowed_by_schedule(schedule_7x48)
+            if limit_sec != last_limit_sec:
+                last_limit_sec = limit_sec
+                warned_marks.clear()
+                grace_started_mono = None
+
+            remaining_sec = limit_sec - used_seconds
+            warn_to_show = None
+            do_lock_apps = False
+            do_lock_ws = False
+
+            if schedule_ok and used_seconds < limit_sec and not force_locked:
+                grace_started_mono = None
+                for mark in WARN_THRESHOLDS_SEC:
+                    if remaining_sec <= mark and mark not in warned_marks:
+                        warned_marks.add(mark)
+                        title = f"Sắp hết giờ sử dụng (còn {_format_warn_label(mark)})"
+                        msg = f"Hạn mức hôm nay còn khoảng {max(1, remaining_sec)} giây."
+                        warn_to_show = (mark, title, msg)
+                        break
+            elif force_locked or not schedule_ok or used_seconds >= limit_sec:
+                if grace_started_mono is None and not force_locked and schedule_ok:
+                    grace_started_mono = now_mono
+                elif force_locked or not schedule_ok or (now_mono - grace_started_mono >= GRACE_PERIOD_SEC):
+                    do_lock_apps = True
+                    if os.name == "nt" and (now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= LOCK_COOLDOWN_SEC):
+                        state_ref["last_lock_mono"] = now_mono
+                        do_lock_ws = True
+
+            if warn_to_show is not None:
+                mark, title, msg = warn_to_show
+                with cfg_lock:
+                    state_ref.setdefault("pending_notifications", []).append({"id": f"warn-{mark}", "title": title, "message": msg})
+                if not args.no_popup:
+                    show_transparent_block_popup(title, msg, key=f"warn-{mark}")
+
+            if do_lock_apps:
+                enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
+            if do_lock_ws:
+                threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
+
+            if blocker_results:
+                new_events = [
+                    {
+                        "idempotency_key": f"appblock-{device_id}-{res.decision.process_name}-{res.decision.pid}-{int(time.time())}",
+                        "event_type": "app_blocked",
+                        "target": res.decision.process_name,
+                        "occurred_at": utcnow_iso(),
+                        "detail": {"action": "terminate", "matched_by": res.decision.matched_by, "terminated": res.terminated},
+                    }
+                    for res in blocker_results
+                ]
+                with cfg_lock:
+                    cfg.setdefault("offline_queue", []).extend(new_events)
+                    flush_config_locked()
+
+            time.sleep(max(2, args.interval))
+    except KeyboardInterrupt:
+        safe_log("\n[agent] Da dung theo yeu cau (Ctrl+C).")
+    finally:
+        stop_workers.set()
+        ws_client.stop()
+        dns_proxy.stop()
+        try:
+            local_server.shutdown()
+            local_server.server_close()
+        except Exception:
+            pass
+        restore_system_dns()
+
+
+if __name__ == "__main__":
+    main()

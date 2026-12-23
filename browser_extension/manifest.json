@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "OGK Domain Tracker",
+  "version": "0.1.0",
+  "description": "Gửi hostname tab đang mở về OGK-Server để thống kê tên miền sạch.",
+  "permissions": ["tabs", "storage", "alarms", "notifications", "webNavigation"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "OGK Domain Tracker"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["blocked.html", "icon.png"],
+      "matches": ["<all_urls>"]
+    }
+  ]
+}

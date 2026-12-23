@@ -1,0 +1,131 @@
+CREATE TABLE parents (
+	id INTEGER NOT NULL, 
+	username VARCHAR(64) NOT NULL, 
+	email VARCHAR(128), 
+	password_hash VARCHAR(255) NOT NULL, 
+	created_at DATETIME, 
+	PRIMARY KEY (id), 
+	UNIQUE (username)
+);
+
+CREATE UNIQUE INDEX ix_parents_email ON parents (email);
+
+CREATE INDEX ix_parents_id ON parents (id);
+
+CREATE TABLE audit_logs (
+	id INTEGER NOT NULL, 
+	actor VARCHAR(64) NOT NULL, 
+	action VARCHAR(64) NOT NULL, 
+	target VARCHAR(128), 
+	detail_json TEXT NOT NULL, 
+	created_at DATETIME, 
+	PRIMARY KEY (id)
+);
+
+CREATE INDEX ix_audit_logs_id ON audit_logs (id);
+
+CREATE TABLE children (
+	id INTEGER NOT NULL, 
+	parent_id INTEGER NOT NULL, 
+	name VARCHAR(100) NOT NULL, 
+	created_at DATETIME, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(parent_id) REFERENCES parents (id)
+);
+
+CREATE INDEX ix_children_id ON children (id);
+
+CREATE TABLE enroll_codes (
+	id INTEGER NOT NULL, 
+	code VARCHAR(8) NOT NULL, 
+	child_id INTEGER NOT NULL, 
+	expires_at DATETIME NOT NULL, 
+	used BOOLEAN, 
+	created_at DATETIME, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(child_id) REFERENCES children (id)
+);
+
+CREATE UNIQUE INDEX ix_enroll_codes_code ON enroll_codes (code);
+
+CREATE INDEX ix_enroll_codes_id ON enroll_codes (id);
+
+CREATE TABLE devices (
+	id VARCHAR(36) NOT NULL, 
+	child_id INTEGER NOT NULL, 
+	hostname VARCHAR(128) NOT NULL, 
+	os_version VARCHAR(128), 
+	agent_version VARCHAR(32), 
+	device_token VARCHAR(128) NOT NULL, 
+	wipe_pending_nonce VARCHAR(64), 
+	current_policy_version INTEGER, 
+	agent_status VARCHAR(32), 
+	uptime_sec INTEGER, 
+	last_seen DATETIME, 
+	created_at DATETIME, 
+	force_locked BOOLEAN NOT NULL, 
+	bonus_until DATETIME, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(child_id) REFERENCES children (id), 
+	UNIQUE (device_token)
+);
+
+CREATE INDEX ix_devices_id ON devices (id);
+
+CREATE TABLE policies (
+	id INTEGER NOT NULL, 
+	device_id VARCHAR(36) NOT NULL, 
+	policy_version INTEGER NOT NULL, 
+	daily_limit_minutes INTEGER NOT NULL, 
+	schedule_7x48_json TEXT NOT NULL, 
+	blocked_domains_json TEXT NOT NULL, 
+	blocked_apps_json TEXT NOT NULL, 
+	safesearch_enabled BOOLEAN NOT NULL, 
+	signature VARCHAR(128) NOT NULL, 
+	updated_at DATETIME, 
+	PRIMARY KEY (id), 
+	UNIQUE (device_id), 
+	FOREIGN KEY(device_id) REFERENCES devices (id)
+);
+
+CREATE INDEX ix_policies_id ON policies (id);
+
+CREATE TABLE event_logs (
+	id INTEGER NOT NULL, 
+	device_id VARCHAR(36) NOT NULL, 
+	idempotency_key VARCHAR(128) NOT NULL, 
+	event_type VARCHAR(64) NOT NULL, 
+	target VARCHAR(255), 
+	detail_json TEXT NOT NULL, 
+	occurred_at DATETIME NOT NULL, 
+	received_at DATETIME, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(device_id) REFERENCES devices (id)
+);
+
+CREATE UNIQUE INDEX ix_event_logs_idempotency_key ON event_logs (idempotency_key);
+
+CREATE INDEX ix_event_logs_id ON event_logs (id);
+
+CREATE INDEX ix_event_logs_device_id ON event_logs (device_id);
+
+CREATE TABLE access_requests (
+	id INTEGER NOT NULL, 
+	device_id VARCHAR(36) NOT NULL, 
+	request_type VARCHAR(32) NOT NULL, 
+	target VARCHAR(255) NOT NULL, 
+	reason TEXT, 
+	status VARCHAR(20) NOT NULL, 
+	extra_minutes INTEGER, 
+	decision_note TEXT, 
+	created_at DATETIME, 
+	decided_at DATETIME, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(device_id) REFERENCES devices (id)
+);
+
+CREATE INDEX ix_access_requests_device_id ON access_requests (device_id);
+
+CREATE INDEX ix_access_requests_id ON access_requests (id);
+
+auth_store keys: ['users', 'sessions']

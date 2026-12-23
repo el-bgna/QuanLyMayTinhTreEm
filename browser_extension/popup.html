@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: sans-serif; width: 280px; padding: 12px; }
+    label { display: block; font-size: 12px; margin-top: 8px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; }
+    button { margin-top: 10px; width: 100%; padding: 8px; cursor: pointer; }
+    #status { margin-top: 8px; font-size: 12px; color: #0a7; }
+  </style>
+</head>
+<body>
+  <h4>OGK Domain Tracker</h4>
+  <label>Server URL
+    <input id="serverUrl" placeholder="http://192.168.1.146:8000" />
+  </label>
+  <label>Device ID
+    <input id="deviceId" placeholder="dev_..." />
+  </label>
+  <label>Device Token
+    <input id="deviceToken" placeholder="tok_..." />
+  </label>
+  <label><input type="checkbox" id="enabled" /> Bật gửi tên miền</label>
+  <button id="saveBtn">Lưu cấu hình</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
