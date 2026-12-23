@@ -93,9 +93,11 @@
 
   <div class="card">
     <h3>🌐 Các trang web em đã ghé thăm</h3>
+    <p class="hint-text">Lọc theo nhóm trang web: {{ "đang bật" if child.category_block_enabled else "đang tắt" }}</p>
+    <p class="hint-text" id="cv-category-summary">{% for c in (stats.category_summary or []) %}{{ c.label }}: {{ c.query_count }} lượt{% if not loop.last %} · {% endif %}{% endfor %}</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Minh họa</th><th>Địa chỉ trang web</th><th>Trạng thái</th></tr></thead>
+        <thead><tr><th>Minh họa</th><th>Địa chỉ trang web</th><th>Phân loại</th><th>Trạng thái</th></tr></thead>
         <tbody id="cv-domains-body">
           {% set doms = stats.top_domains if stats and stats.top_domains else [] %}
           {% for d in doms %}
@@ -108,13 +110,14 @@
               {% endif %}
             </td>
             <td><strong>{{ d.domain }}</strong></td>
+            <td>{{ d.category_label }}</td>
             <td>
               {% if d.blocked_count and d.blocked_count > 0 %}Trang này đang tạm khóa theo quy định của ba mẹ ({{ d.blocked_count }} lần)
               {% else %}Đã truy cập bình thường ({{ d.query_count }} lượt){% endif %}
             </td>
           </tr>
           {% else %}
-          <tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
+          <tr><td colspan="4" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -299,9 +302,10 @@
             ? '<span style="display:inline-flex; align-items:center; gap:6px; background:#fef3c7; color:#b45309; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🛡️ Tạm chặn</span>'
             : '<span style="display:inline-flex; align-items:center; gap:6px; background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🌐 Trang web</span>';
           var txt = blk ? ("Trang này đang tạm khóa theo quy định của ba mẹ (" + esc(x.blocked_count) + " lần)") : ("Đã truy cập bình thường (" + esc(x.query_count || 0) + " lượt)");
-          return '<tr><td style="width:90px;">' + badge + "</td><td><strong>" + esc(x.domain) + "</strong></td><td>" + txt + "</td></tr>";
+          return '<tr><td style="width:90px;">' + badge + "</td><td><strong>" + esc(x.domain) + "</strong></td><td>" + esc(x.category_label || "") + "</td><td>" + txt + "</td></tr>";
         }).join("")
-      : '<tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>';
+      : '<tr><td colspan="4" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>';
+    document.getElementById("cv-category-summary").textContent = (stats.category_summary || []).map(function (c) { return c.label + ": " + c.query_count + " lượt"; }).join(" · ");
 
     var appReasons = d.app_reasons || {};
     var domainReasons = d.domain_reasons || {};

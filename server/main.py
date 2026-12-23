@@ -38,6 +38,11 @@ def _ensure_sqlite_columns() -> None:
                 if col_name not in existing:
                     conn.execute(text(ddl))
 
+    if "policies" in inspector.get_table_names():
+        if "category_block_enabled" not in {c["name"] for c in inspector.get_columns("policies")}:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE policies ADD COLUMN category_block_enabled BOOLEAN DEFAULT 1 NOT NULL"))
+
 
 _ensure_sqlite_columns()
 audit.install_audit_guards(engine)
@@ -56,6 +61,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from agent.categorizer import CATEGORY_LABELS, UNCLASSIFIED, DomainCategorizer
+
+categorizer = DomainCategorizer()
 POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
 RETENTION_DAYS = 90
 ONLINE_TTL_SEC = 25
@@ -475,6 +483,10 @@ class PolicyUpdateRequest(BaseModel):
     quota_weekend: int | None = None
 
 
+class CategoryBlockRequest(BaseModel):
+    enabled: bool
+
+
 class RequestDecisionBody(BaseModel):
     decision: str
     extra_minutes: int = 0
@@ -526,6 +538,7 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
     domain_stats: dict[str, dict] = {}
     blocked_apps_cnt = 0
     blocked_domains_cnt = 0
+    category_stats: dict[str, dict] = {}
 
     for ev in rows:
         occ = ev.occurred_at
@@ -570,6 +583,17 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
             entry = domain_stats.setdefault(
                 dom_lower, {"domain": dom_lower, "query_count": 0, "blocked_count": 0}
             )
+            category = detail.get("category")
+            if category not in CATEGORY_LABELS:
+                category = categorizer.classify(target)
+            if entry.get("category", UNCLASSIFIED) == UNCLASSIFIED:
+                entry["category"] = category
+                entry["category_label"] = CATEGORY_LABELS[category]
+            cat = category_stats.setdefault(
+                category, {"category": category, "label": CATEGORY_LABELS[category], "query_count": 0, "blocked_count": 0}
+            )
+            cat["query_count"] += 1
+            cat["blocked_count"] += int(ev_type == "blocked_domain")
             entry["query_count"] += 1
             if ev_type == "blocked_domain":
                 entry["blocked_count"] += 1
@@ -608,6 +632,7 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
         "weekly_series": weekly_series,
         "top_apps": top_apps,
         "top_domains": top_domains,
+        "category_summary": sorted(category_stats.values(), key=lambda x: x["query_count"], reverse=True),
         "blocked_summary": {
             "total": blocked_apps_cnt + blocked_domains_cnt,
             "apps": blocked_apps_cnt,
@@ -1058,6 +1083,7 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
         "domain_reasons": reasons.get("domains", {}) if isinstance(reasons, dict) else {},
         "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
+        "category_block_enabled": policy.category_block_enabled,
         "signature": sig,
     }
 
@@ -1086,7 +1112,7 @@ def ingest_events(
             "duration_sec": max(0, int(detail.get("duration_sec", 0) or 0)),
             "policy_id": policy_id,
         }
-        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source"):
+        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source", "category"):
             if k in detail:
                 safe_detail[k] = detail[k]
         db.add(models.EventLog(
@@ -1308,6 +1334,25 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
         "safesearch_enabled": policy.safesearch_enabled,
         "signature": policy.signature,
     }
+
+
+@app.put("/policy/{device_id}/category-block")
+async def set_category_block(device_id: str, payload: CategoryBlockRequest, request: Request, db: Session = Depends(get_db)):
+    policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    before = audit.policy_snapshot(policy)
+    policy.category_block_enabled = payload.enabled
+    policy.policy_version = policy.policy_version + 1
+    domains = json.loads(policy.blocked_domains_json or "[]")
+    policy.signature = sign_policy_payload(device_id, policy.policy_version, policy.daily_limit_minutes, domains)
+    policy.updated_at = utcnow()
+    old_value, new_value = audit.diff_snapshots(before, audit.policy_snapshot(policy))
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
+    db.commit()
+    await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
+    return {"category_block_enabled": policy.category_block_enabled, "policy_version": policy.policy_version}
 
 
 @app.post("/requests/{request_id}/decision")

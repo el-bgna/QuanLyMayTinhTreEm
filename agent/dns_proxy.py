@@ -126,6 +126,7 @@ class LocalDNSProxy:
         self.log_cooldown_sec = log_cooldown_sec
         self._max_workers = max(4, int(max_workers))
         self._blocked_domains: set[str] = set()
+        self._category_block_enabled = True
         self._safesearch_enabled: bool = True
         self.categorizer = DomainCategorizer()
         self._last_logged: dict[tuple[str, str], float] = {}
@@ -159,11 +160,12 @@ class LocalDNSProxy:
             self.upstream_list = cleaned
             self.upstream_dns = cleaned[0]
 
-    def update_policy(self, blocked_domains: Iterable[str], safesearch_enabled: bool = True) -> None:
+    def update_policy(self, blocked_domains: Iterable[str], safesearch_enabled: bool = True, category_block_enabled: bool = True) -> None:
         cleaned = {_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}
         with self._lock:
             self._blocked_domains = cleaned
             self._safesearch_enabled = bool(safesearch_enabled)
+            self._category_block_enabled = bool(category_block_enabled)
 
     def _emit_event(self, ev_type: str, domain: str) -> None:
         if not self.on_event:
@@ -193,7 +195,7 @@ class LocalDNSProxy:
         with self._lock:
             if any(d == r or d.endswith("." + r) for r in self._blocked_domains):
                 return True
-        return self.categorizer.is_blocked(d)
+        return self.categorizer.is_blocked(d, self._category_block_enabled)
 
     def _get_safesearch_target(self, domain: str) -> str | None:
         with self._lock:

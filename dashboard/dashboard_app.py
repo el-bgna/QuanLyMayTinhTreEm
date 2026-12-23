@@ -508,6 +508,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "blocked_apps": ", ".join(blocked_apps_list),
         "domain_reasons": domain_reasons_map,
         "app_reasons": app_reasons_map,
+        "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
         "schedule_7x48": policy_data.get("schedule_7x48", {}) if policy_data else {},
     }
 
@@ -747,6 +748,25 @@ def parent_dashboard(request: Request, device_id: str | None = None):
         "parent_dashboard.html",
         {"user": user, "csrf_token": rec["csrf"], **data},
     )
+
+
+@app.post("/category-block")
+def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r = client.put(
+                f"/policy/{device_id}/category-block",
+                headers=server_headers(request, user["email"]),
+                json={"enabled": bool(enabled)},
+            )
+            if r.status_code >= 400:
+                print(f"[dash][CATEGORY] Loi {r.status_code} cho {device_id}: {r.text}")
+    return RedirectResponse("/dashboard", status_code=302)
 
 
 @app.post("/children/{child_id}/policy")
@@ -1095,7 +1115,7 @@ def api_child_view_by_device(device_id: str):
     child = {
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
-        "name": device_info.get("hostname") or "Thiết bị của em",
+        "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
         "daily_quota_weekday_min": daily_limit,
         "daily_quota_weekend_min": daily_limit,
     }
@@ -1200,7 +1220,7 @@ def child_view_by_device(device_id: str, request: Request):
     child = {
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
-        "name": device_info.get("hostname") or "Thiết bị của em",
+        "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
         "daily_quota_weekday_min": daily_limit,
         "daily_quota_weekend_min": daily_limit,
     }

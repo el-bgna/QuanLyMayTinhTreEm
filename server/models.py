@@ -77,6 +77,7 @@ class Policy(Base):
     blocked_domains_json = Column(Text, default="[]", nullable=False)
     blocked_apps_json = Column(Text, default="[]", nullable=False)
     safesearch_enabled = Column(Boolean, default=True, nullable=False)
+    category_block_enabled = Column(Boolean, default=True, nullable=False)
     signature = Column(String(128), default="unsigned", nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

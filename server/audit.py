@@ -137,6 +137,7 @@ def policy_snapshot(policy: models.Policy) -> dict[str, str]:
         "Lý do chặn web": "; ".join(f"{k}: {v}" for k, v in sorted(reasons.get("domains", {}).items())) or "trống",
         "Lý do chặn app": "; ".join(f"{k}: {v}" for k, v in sorted(reasons.get("apps", {}).items())) or "trống",
         "SafeSearch": "bật" if policy.safesearch_enabled else "tắt",
+        "Chặn theo phân loại (6-11)": "bật" if policy.category_block_enabled else "tắt",
     }
     for day in range(7):
         snapshot[f"Lịch {DAY_NAMES[day]}"] = describe_day(saved.get(str(day)))

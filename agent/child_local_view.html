@@ -219,7 +219,7 @@
       document.getElementById("domains-body").innerHTML = doms.length
         ? doms.map(function (x) {
             var blk = Number(x.blocked_count || 0) > 0;
-            return '<tr><td><span class="badge ' + (blk ? "b-warn" : "b-ok") + '">' + (blk ? "🛡️ Tạm chặn" : "🌐 Hợp lệ") + "</span></td><td><strong>" + esc(x.domain) + "</strong></td><td>" + (blk ? "Đã chặn " + x.blocked_count + " lần" : (x.query_count || 0) + " lượt") + "</td></tr>";
+            return '<tr><td><span class="badge ' + (blk ? "b-warn" : "b-ok") + '">' + (blk ? "🛡️ Tạm chặn" : "🌐 Hợp lệ") + "</span></td><td><strong>" + esc(x.domain) + "</strong><br><small>" + esc(x.category_label || "") + "</small></td><td>" + (blk ? "Đã chặn " + x.blocked_count + " lần" : (x.query_count || 0) + " lượt") + "</td></tr>";
           }).join("")
         : '<tr><td colspan="3" class="muted">Chưa có trang web nào được ghi nhận.</td></tr>';
 

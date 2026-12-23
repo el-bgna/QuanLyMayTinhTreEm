@@ -23,6 +23,7 @@ import uuid
 
 from app_blocker import AppBlocker
 from dns_proxy import LocalDNSProxy
+from categorizer import DomainCategorizer
 
 try:
     import websocket
@@ -101,6 +102,14 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
 
 def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
+
+
+CATEGORIZER = DomainCategorizer()
+
+
+def category_blocked_domains(enabled: bool) -> list[str]:
+    """Ten mien bi chan theo phan loai, gui cho extension."""
+    return [d for d in CATEGORIZER.table if CATEGORIZER.is_blocked(d, enabled)]
 
 
 def load_config() -> dict:
@@ -578,7 +587,9 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             "deviceId": str(cfg.get("device_id") or device_id),
                             "deviceToken": str(cfg.get("device_token") or token),
                             "enabled": True,
-                            "blockedDomains": list(pol_obj.get("blocked_domains") or []),
+                            "blockedDomains": list(pol_obj.get("blocked_domains") or []) + category_blocked_domains(
+                                bool(pol_obj.get("category_block_enabled", True))
+                            ),
                             "domainReasons": dom_reasons,
                         }
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -792,7 +803,7 @@ def main() -> None:
                 enqueue_event(ev_type, domain, detail=detail)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
-    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
+    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
     threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
     dns_proxy.start()
 
@@ -981,7 +992,7 @@ def main() -> None:
                         cfg["domain_reasons"] = {_normalize_domain(k): str(v).strip() for k, v in dom_reasons_pol.items() if _normalize_domain(k)}
                         cfg["app_reasons"] = {str(k).strip().lower(): str(v).strip() for k, v in app_reasons_pol.items() if str(k).strip()}
                         domains_to_apply = list(fetched_policy.get("blocked_domains") or [])
-                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)))
+                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)), bool(fetched_policy.get("category_block_enabled", True)))
                         first_sync_done = True
                         state_ref["force_sync"] = False
                         flush_config_locked()

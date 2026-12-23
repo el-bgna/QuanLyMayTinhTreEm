@@ -54,6 +54,18 @@
   </div>
 </div>
 
+<div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+  <div>
+    <strong>Chặn theo phân loại tên miền (trẻ 6–11 tuổi): {{ "ĐANG BẬT" if child.category_block_enabled else "ĐANG TẮT" }}</strong>
+    <div class="hint-text">Bật: chặn Mạng xã hội, Trò chơi, Không phù hợp. Tắt: vẫn chặn Không phù hợp và danh sách chặn thủ công.</div>
+  </div>
+  <form method="post" action="/category-block" style="margin:0;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="enabled" value="{{ 0 if child.category_block_enabled else 1 }}">
+    <button type="submit" class="{{ '' if child.category_block_enabled else 'primary' }}">{{ "Tắt chặn" if child.category_block_enabled else "Bật chặn" }}</button>
+  </form>
+</div>
+
 <div class="card">
   <h3>Cấu hình hạn mức & danh sách chặn</h3>
   <form method="post" action="/children/{{ child.id }}/policy" id="policy-form">
@@ -158,19 +170,21 @@
   </div>
   <div class="card">
     <h3>Top 10 tên miền</h3>
+    <p class="hint-text" id="category-summary">{% for c in (stats.category_summary or []) %}{{ c.label }}: {{ c.query_count }} lượt{% if not loop.last %} · {% endif %}{% endfor %}</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>#</th><th>Tên miền</th><th>Truy vấn</th><th>Chặn</th></tr></thead>
+        <thead><tr><th>#</th><th>Tên miền</th><th>Phân loại</th><th>Truy vấn</th><th>Chặn</th></tr></thead>
         <tbody id="top-domains-tbody">
           {% for d in stats.top_domains %}
           <tr>
             <td>{{ loop.index }}</td>
             <td>{{ d.domain }}</td>
+            <td>{{ d.category_label }}</td>
             <td>{{ d.query_count }}</td>
             <td>{{ d.blocked_count }}</td>
           </tr>
           {% else %}
-          <tr><td colspan="4" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>
+          <tr><td colspan="5" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -640,7 +654,8 @@
     var domBody = document.getElementById("top-domains-tbody");
     if (domBody) {
       var doms = stats.top_domains || [];
-      domBody.innerHTML = doms.length ? doms.map(function (d, i) { return "<tr><td>" + (i + 1) + "</td><td>" + (d.domain || "") + "</td><td>" + (d.query_count || 0) + "</td><td>" + (d.blocked_count || 0) + "</td></tr>"; }).join("") : '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>';
+      domBody.innerHTML = doms.length ? doms.map(function (d, i) { return "<tr><td>" + (i + 1) + "</td><td>" + (d.domain || "") + "</td><td>" + (d.category_label || "") + "</td><td>" + (d.query_count || 0) + "</td><td>" + (d.blocked_count || 0) + "</td></tr>"; }).join("") : '<tr><td colspan="5" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>';
+      document.getElementById("category-summary").textContent = (stats.category_summary || []).map(function (c) { return c.label + ": " + c.query_count + " lượt"; }).join(" · ");
     }
   }
   paintTop(INIT_STATS);

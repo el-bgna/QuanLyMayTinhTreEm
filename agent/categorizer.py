@@ -13,6 +13,16 @@ DEFAULT_POLICY = {
     "khong_phu_hop": "block",
     UNCLASSIFIED: "allow",
 }
+CATEGORY_LABELS = {
+    "giao_duc": "Giáo dục",
+    "giai_tri": "Giải trí",
+    "mang_xa_hoi": "Mạng xã hội",
+    "tro_choi": "Trò chơi",
+    "khong_phu_hop": "Không phù hợp",
+    UNCLASSIFIED: "Chưa phân loại",
+}
+# Nhom luon bi chan, ke ca khi phu huynh tat chan theo phan loai
+ALWAYS_BLOCKED = {"khong_phu_hop"}
 
 
 class DomainCategorizer:
@@ -44,5 +54,8 @@ class DomainCategorizer:
                 return category
         return UNCLASSIFIED
 
-    def is_blocked(self, domain: str) -> bool:
-        return self.policy[self.classify(domain)] == "block"
+    def is_blocked(self, domain: str, enabled: bool = True) -> bool:
+        category = self.classify(domain)
+        if not enabled and category not in ALWAYS_BLOCKED:
+            return False
+        return self.policy[category] == "block"
