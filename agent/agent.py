@@ -85,48 +85,6 @@ def get_idle_seconds() -> float:
         return 0.0
 
 
-# True khi chay duoi Windows Service (Session 0, khong co man hinh cua tre)
-SERVICE_MODE = False
-_TRAY_IDLE = {"sec": 0.0, "at": 0.0}
-TRAY_REPORT_TTL_SEC = 15.0
-
-
-def active_console_session() -> int | None:
-    """Phien dang hien tren man hinh va da co nguoi dang nhap, nguoc lai None."""
-    sid = ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
-    if sid == 0xFFFFFFFF:
-        return None
-    buf, size = ctypes.c_void_p(), ctypes.c_uint()
-    wts = ctypes.windll.wtsapi32
-    if not wts.WTSQuerySessionInformationW(None, sid, 5, ctypes.byref(buf), ctypes.byref(size)):  # 5 = WTSUserName
-        return None
-    try:
-        return sid if ctypes.wstring_at(buf) else None
-    finally:
-        wts.WTSFreeMemory(buf)
-
-
-def current_idle_seconds() -> float:
-    if not SERVICE_MODE:
-        return get_idle_seconds()
-    if active_console_session() is None:
-        return float("inf")  # chua ai dang nhap: khong tinh gio
-    if time.monotonic() - _TRAY_IDLE["at"] <= TRAY_REPORT_TTL_SEC:
-        return _TRAY_IDLE["sec"]
-    return 0.0  # tray bi tat: van tinh gio, tre khong lach duoc
-
-
-def lock_workstation() -> None:
-    if os.name != "nt":
-        return
-    if not SERVICE_MODE:
-        subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
-        return
-    sid = active_console_session()
-    if sid is not None:
-        ctypes.windll.wtsapi32.WTSDisconnectSession(None, sid, False)  # ve man hinh dang nhap
-
-
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -144,42 +102,6 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
 
 def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
-
-
-CATEGORIZER = DomainCategorizer()
-
-
-# Chặn trang chính thì chặn luôn các tên miền mà web/ứng dụng đó dùng để tải nội dung
-RELATED_DOMAINS = {
-    "youtube.com": ["youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com", "youtube.googleapis.com", "googlevideo.com"],
-    "facebook.com": ["fb.com", "fbcdn.net", "messenger.com"],
-    "instagram.com": ["cdninstagram.com"],
-    "tiktok.com": ["tiktokv.com", "tiktokcdn.com"],
-}
-
-
-def expand_blocked_domains(domains) -> list[str]:
-    result: dict[str, None] = {}
-    for raw in domains or []:
-        d = _normalize_domain(str(raw))
-        if d:
-            result[d] = None
-            result.update(dict.fromkeys(RELATED_DOMAINS.get(d, [])))
-    return list(result)
-
-
-def is_admin() -> bool:
-    if os.name != "nt":
-        return True
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
-def category_blocked_domains(enabled: bool) -> list[str]:
-    """Ten mien bi chan theo phan loai, gui cho extension."""
-    return [d for d in CATEGORIZER.table if CATEGORIZER.is_blocked(d, enabled)]
 
 
 def load_config() -> dict:
@@ -213,8 +135,10 @@ def cleanup_stale_dns_backups() -> None:
     for p in BASE_DIR.glob("dns_backup_*.json"):
         if p == DNS_BACKUP_PATH:
             continue
-        # Lần chạy trước bị tắt ngang: khôi phục DNS rồi mới xóa file backup
-        _restore_dns_from(p)
+        try:
+            p.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _run_ps(cmd: str, timeout: int = 8) -> subprocess.CompletedProcess:
@@ -282,19 +206,17 @@ def apply_system_dns_capture(listen_ip: str = "127.0.0.1") -> bool:
             if isinstance(cur_dns, str):
                 cur_dns = [cur_dns]
             old_servers = [str(s).strip() for s in cur_dns if str(s).strip() and str(s).strip() != listen_ip]
-            # Ghi backup TRƯỚC khi đổi DNS; danh sách rỗng = khi khôi phục thì reset về DHCP
-            backup[alias] = old_servers
-            DNS_BACKUP_PATH.write_text(json.dumps(backup, indent=2, ensure_ascii=False), encoding="utf-8")
+            if old_servers:
+                backup[alias] = old_servers
             res = _run_ps(
-                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '{listen_ip}' -ErrorAction Stop; "
-                # Trỏ DNS IPv6 về ::1 để máy không đi vòng qua DNS IPv6 của router
-                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '::1' -ErrorAction SilentlyContinue; "
-                "exit 0"
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '{listen_ip}'; "
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ResetServerAddresses -AddressFamily IPv6"
             )
             if res.returncode == 0:
                 changed_aliases.append(alias)
         if not changed_aliases:
             return False
+        DNS_BACKUP_PATH.write_text(json.dumps(backup, indent=2, ensure_ascii=False), encoding="utf-8")
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
         return True
     except Exception:
@@ -309,24 +231,21 @@ def restore_system_dns() -> None:
         if _DNS_RESTORED_ONCE:
             return
         _DNS_RESTORED_ONCE = True
-    _restore_dns_from(DNS_BACKUP_PATH)
-
-
-def _restore_dns_from(path: Path) -> None:
     try:
-        if not path.exists():
+        if not DNS_BACKUP_PATH.exists():
             return
-        backup = json.loads(path.read_text(encoding="utf-8"))
+        backup = json.loads(DNS_BACKUP_PATH.read_text(encoding="utf-8"))
         if isinstance(backup, dict):
             for alias, servers in backup.items():
                 clean = [str(s).strip() for s in (servers or []) if str(s).strip() and str(s).strip() != "127.0.0.1"]
-                # Reset trước để bỏ cả ::1 (IPv6), rồi đặt lại DNS cũ nếu có
-                ps_cmd = f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ResetServerAddresses"
-                if clean:
-                    ps_cmd += f"; Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses @({','.join(repr(s) for s in clean)})"
+                ps_cmd = (
+                    f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ResetServerAddresses"
+                    if not clean
+                    else f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses @({','.join(repr(s) for s in clean)})"
+                )
                 _run_ps(ps_cmd)
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
-        path.unlink(missing_ok=True)
+        DNS_BACKUP_PATH.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -515,7 +434,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
     global _LAST_HOSTS_SIGNATURE
     if os.name != "nt" or not HOSTS_PATH.exists():
         return False
-    domains = tuple(sorted(expand_blocked_domains(blocked_domains)))
+    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}))
     if not force and domains == _LAST_HOSTS_SIGNATURE:
         return True
     try:
@@ -533,7 +452,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
         if domains:
             cleaned.append(HOSTS_MARKER_START)
             for domain in domains:
-                for h in (domain, f"www.{domain}", f"m.{domain}"):
+                for h in (domain, f"www.{domain}"):
                     cleaned.append(f"127.0.0.1 {h}")
                     cleaned.append(f"::1 {h}")
             cleaned.append(HOSTS_MARKER_END)
@@ -542,8 +461,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
         threading.Thread(target=_sync_firewall_block, args=(list(domains),), daemon=True).start()
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=5)
         return True
-    except Exception as exc:
-        safe_log(f"[agent] KHONG ghi duoc file hosts (can chay bang quyen Administrator): {exc}")
+    except Exception:
         return False
 
 
@@ -628,7 +546,7 @@ class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str) -> ThreadingLocalHTTPServer:
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
     class LocalHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -661,9 +579,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             "deviceId": str(cfg.get("device_id") or device_id),
                             "deviceToken": str(cfg.get("device_token") or token),
                             "enabled": True,
-                            "blockedDomains": expand_blocked_domains(pol_obj.get("blocked_domains")) + category_blocked_domains(
-                                bool(pol_obj.get("category_block_enabled", True))
-                            ),
+                            "blockedDomains": list(pol_obj.get("blocked_domains") or []),
                             "domainReasons": dom_reasons,
                         }
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -747,14 +663,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
 
         def do_POST(self):
             try:
-                if self.path == "/user-activity":
-                    length = int(self.headers.get("Content-Length", 0))
-                    data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-                    # Bo qua tray cua phien khac (vd: tai khoan da chuyen di)
-                    if not SERVICE_MODE or data.get("session_id") == active_console_session():
-                        _TRAY_IDLE.update(sec=float(data.get("idle_sec", 0)), at=time.monotonic())
-                    self.send_response(204); self.end_headers()
-                elif self.path == "/child-request":
+                if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     subject_raw = str(data.get("subject") or "").strip()
@@ -788,8 +697,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
     return server
 
 
-def main(argv: list[str] | None = None, stop_event: threading.Event | None = None) -> None:
-    stop_event = stop_event or threading.Event()
+def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
     parser.add_argument("--enroll-code", default="")
@@ -799,8 +707,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     parser.add_argument("--no-popup", action="store_true")
     parser.add_argument("--capture-dns", action="store_true")
     parser.add_argument("--no-capture-dns", action="store_true")
-    parser.add_argument("--enroll-only", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
 
     cleanup_stale_dns_backups()
     atexit.register(restore_system_dns)
@@ -832,9 +739,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             "last_bonus_epoch": 0,
         }
         save_config(cfg)
-
-    if args.enroll_only:
-        return
 
     cfg["server_url"] = server_url
     cfg.setdefault("domain_reasons", {})
@@ -889,27 +793,14 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 enqueue_event(ev_type, domain, detail=detail)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
-    dns_proxy.update_policy(expand_blocked_domains(init_pol.get("blocked_domains")), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
+    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
     threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
     dns_proxy.start()
 
-    if not is_admin():
-        safe_log("[agent] CANH BAO: KHONG co quyen Administrator -> KHONG chan duoc web. Hay chay install_service.bat hoac mo PowerShell (Admin).")
-
-    # Mac dinh luon chuyen DNS ve agent; chi tat khi co --no-capture-dns
-    if not args.no_capture_dns:
+    if bool(args.capture_dns) and not bool(args.no_capture_dns):
         disable_browser_doh_policies()
-
-        def capture_dns_worker() -> None:
-            # Service co the khoi dong truoc khi co mang: thu lai cho den khi duoc
-            while not stop_event.is_set():
-                if _dns_selftest("127.0.0.1", 53) and apply_system_dns_capture("127.0.0.1"):
-                    safe_log("[agent] Da chuyen DNS he thong ve 127.0.0.1")
-                    return
-                safe_log("[agent] CANH BAO: chua chuyen duoc DNS (mang / quyen Admin / cong 53), thu lai sau 30s")
-                stop_event.wait(30)
-
-        threading.Thread(target=capture_dns_worker, daemon=True).start()
+        if _dns_selftest("127.0.0.1", 53):
+            apply_system_dns_capture("127.0.0.1")
 
     stop_workers = threading.Event()
     last_cfg_save_mono = time.monotonic()
@@ -953,7 +844,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 state_ref["force_locked"] = True
                 threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
                 if os.name == "nt":
-                    threading.Thread(target=lock_workstation, daemon=True).start()
+                    threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
@@ -1091,9 +982,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         cfg["domain_reasons"] = {_normalize_domain(k): str(v).strip() for k, v in dom_reasons_pol.items() if _normalize_domain(k)}
                         cfg["app_reasons"] = {str(k).strip().lower(): str(v).strip() for k, v in app_reasons_pol.items() if str(k).strip()}
                         domains_to_apply = list(fetched_policy.get("blocked_domains") or [])
-                        dns_proxy.update_policy(expand_blocked_domains(domains_to_apply), bool(fetched_policy.get("safesearch_enabled", True)), bool(fetched_policy.get("category_block_enabled", True)))
+                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)))
                         first_sync_done = True
-                        safe_log(f"[agent] Ap dung policy v{cfg['policy_version']} | web chan={domains_to_apply} | app chan={fetched_policy.get('blocked_apps') or []}")
                         state_ref["force_sync"] = False
                         flush_config_locked()
 
@@ -1128,7 +1018,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
 
     try:
-        while not stop_event.is_set():
+        while True:
             now_mono = time.monotonic()
             elapsed = max(0, int(now_mono - last_tick))
             if elapsed > 60:  # máy vừa ngủ/treo: không tính khoảng này
@@ -1136,7 +1026,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             else:
                 last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
-            idle_sec = current_idle_seconds()
+            idle_sec = get_idle_seconds()
             is_idle = idle_sec > IDLE_LIMIT_SEC
 
             with cfg_lock:
@@ -1221,7 +1111,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             if do_lock_apps:
                 enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
             if do_lock_ws:
-                threading.Thread(target=lock_workstation, daemon=True).start()
+                threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
 
             if blocker_results:
                 new_events = [
@@ -1238,7 +1128,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     cfg.setdefault("offline_queue", []).extend(new_events)
                     flush_config_locked()
 
-            stop_event.wait(max(2, args.interval))
+            time.sleep(max(2, args.interval))
     except KeyboardInterrupt:
         safe_log("\n[agent] Da dung theo yeu cau (Ctrl+C).")
     finally:
