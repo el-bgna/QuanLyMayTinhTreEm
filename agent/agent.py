@@ -149,6 +149,34 @@ def today_str() -> str:
 CATEGORIZER = DomainCategorizer()
 
 
+# Chặn trang chính thì chặn luôn các tên miền mà web/ứng dụng đó dùng để tải nội dung
+RELATED_DOMAINS = {
+    "youtube.com": ["youtu.be", "youtube-nocookie.com", "youtubei.googleapis.com", "youtube.googleapis.com", "googlevideo.com"],
+    "facebook.com": ["fb.com", "fbcdn.net", "messenger.com"],
+    "instagram.com": ["cdninstagram.com"],
+    "tiktok.com": ["tiktokv.com", "tiktokcdn.com"],
+}
+
+
+def expand_blocked_domains(domains) -> list[str]:
+    result: dict[str, None] = {}
+    for raw in domains or []:
+        d = _normalize_domain(str(raw))
+        if d:
+            result[d] = None
+            result.update(dict.fromkeys(RELATED_DOMAINS.get(d, [])))
+    return list(result)
+
+
+def is_admin() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def category_blocked_domains(enabled: bool) -> list[str]:
     """Ten mien bi chan theo phan loai, gui cho extension."""
     return [d for d in CATEGORIZER.table if CATEGORIZER.is_blocked(d, enabled)]
@@ -487,7 +515,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
     global _LAST_HOSTS_SIGNATURE
     if os.name != "nt" or not HOSTS_PATH.exists():
         return False
-    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}))
+    domains = tuple(sorted(expand_blocked_domains(blocked_domains)))
     if not force and domains == _LAST_HOSTS_SIGNATURE:
         return True
     try:
@@ -505,7 +533,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
         if domains:
             cleaned.append(HOSTS_MARKER_START)
             for domain in domains:
-                for h in (domain, f"www.{domain}"):
+                for h in (domain, f"www.{domain}", f"m.{domain}"):
                     cleaned.append(f"127.0.0.1 {h}")
                     cleaned.append(f"::1 {h}")
             cleaned.append(HOSTS_MARKER_END)
@@ -633,7 +661,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             "deviceId": str(cfg.get("device_id") or device_id),
                             "deviceToken": str(cfg.get("device_token") or token),
                             "enabled": True,
-                            "blockedDomains": list(pol_obj.get("blocked_domains") or []) + category_blocked_domains(
+                            "blockedDomains": expand_blocked_domains(pol_obj.get("blocked_domains")) + category_blocked_domains(
                                 bool(pol_obj.get("category_block_enabled", True))
                             ),
                             "domainReasons": dom_reasons,
@@ -861,11 +889,15 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 enqueue_event(ev_type, domain, detail=detail)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
-    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
+    dns_proxy.update_policy(expand_blocked_domains(init_pol.get("blocked_domains")), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
     threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
     dns_proxy.start()
 
-    if bool(args.capture_dns) and not bool(args.no_capture_dns):
+    if not is_admin():
+        safe_log("[agent] CANH BAO: KHONG co quyen Administrator -> KHONG chan duoc web. Hay chay install_service.bat hoac mo PowerShell (Admin).")
+
+    # Mac dinh luon chuyen DNS ve agent; chi tat khi co --no-capture-dns
+    if not args.no_capture_dns:
         disable_browser_doh_policies()
 
         def capture_dns_worker() -> None:
@@ -1059,8 +1091,9 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         cfg["domain_reasons"] = {_normalize_domain(k): str(v).strip() for k, v in dom_reasons_pol.items() if _normalize_domain(k)}
                         cfg["app_reasons"] = {str(k).strip().lower(): str(v).strip() for k, v in app_reasons_pol.items() if str(k).strip()}
                         domains_to_apply = list(fetched_policy.get("blocked_domains") or [])
-                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)), bool(fetched_policy.get("category_block_enabled", True)))
+                        dns_proxy.update_policy(expand_blocked_domains(domains_to_apply), bool(fetched_policy.get("safesearch_enabled", True)), bool(fetched_policy.get("category_block_enabled", True)))
                         first_sync_done = True
+                        safe_log(f"[agent] Ap dung policy v{cfg['policy_version']} | web chan={domains_to_apply} | app chan={fetched_policy.get('blocked_apps') or []}")
                         state_ref["force_sync"] = False
                         flush_config_locked()
 

@@ -511,6 +511,13 @@ class PolicyUpdateRequest(BaseModel):
     quota_weekend: int | None = None
 
 
+class BlockListRequest(BaseModel):
+    blocked_domains: list[str] = []
+    blocked_apps: list[str] = []
+    domain_reasons: dict[str, str] = {}
+    app_reasons: dict[str, str] = {}
+
+
 class CategoryBlockRequest(BaseModel):
     enabled: bool
 
@@ -1376,6 +1383,44 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
         "safesearch_enabled": policy.safesearch_enabled,
         "signature": policy.signature,
     }
+
+
+@app.put("/policy/{device_id}/block-list")
+async def set_block_list(device_id: str, payload: BlockListRequest, request: Request, db: Session = Depends(get_db)):
+    """Chỉ lưu danh sách chặn; giữ nguyên hạn mức, lịch, giờ cộng thêm và trạng thái khóa."""
+    if not audit.is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    before = audit.policy_snapshot(policy)
+
+    domains = list(dict.fromkeys(d for d in (to_registrable_domain(x) for x in payload.blocked_domains) if d))
+    apps = list(dict.fromkeys(a.strip().lower() for a in payload.blocked_apps if a.strip()))
+    dom_reasons = {to_registrable_domain(k): v.strip() for k, v in payload.domain_reasons.items()}
+    app_reasons = {k.strip().lower(): v.strip() for k, v in payload.app_reasons.items()}
+    missing = [x for x in domains if not dom_reasons.get(x)] + [x for x in apps if not app_reasons.get(x)]
+    if missing:
+        raise HTTPException(status_code=400, detail="Thiếu lí do chặn: " + ", ".join(missing))
+
+    sched = json.loads(policy.schedule_7x48_json or "{}")
+    sched["_reasons"] = {
+        "domains": {d: dom_reasons[d] for d in domains},
+        "apps": {a: app_reasons[a] for a in apps},
+    }
+    policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
+    policy.blocked_domains_json = json.dumps(domains)
+    policy.blocked_apps_json = json.dumps(apps)
+    policy.policy_version = policy.policy_version + 1
+    policy.signature = sign_policy_payload(device_id, policy.policy_version, policy.daily_limit_minutes, domains)
+    policy.updated_at = utcnow()
+
+    old_value, new_value = audit.diff_snapshots(before, audit.policy_snapshot(policy))
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
+    db.commit()
+    await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
+    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps}
 
 
 @app.put("/policy/{device_id}/category-block")

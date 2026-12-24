@@ -126,6 +126,7 @@
   <h3>Cấu hình hạn mức & danh sách chặn</h3>
   <form method="post" action="/children/{{ child.id }}/policy" id="policy-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="device_id" value="{{ child.device_id or '' }}" />
     <input type="hidden" name="blocked_domains" id="blocked_domains_hidden" value="{{ child.blocked_domains }}" />
     <input type="hidden" name="blocked_apps" id="blocked_apps_hidden" value="{{ child.blocked_apps }}" />
     <input type="hidden" name="domain_reasons_json" id="domain_reasons_json" value="{}" />
@@ -148,10 +149,12 @@
         Chặn tên miền hoặc ứng dụng (bắt buộc nhập Tên và Lí do)
       </label>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
-        <input id="block_name_input" type="text" placeholder="Tên (vd: youtube.com hoặc notepad.exe)" style="flex:1 1 220px;" />
+        <input id="block_name_input" type="text" placeholder="Tên (vd: youtube.com hoặc notepad.exe)" autocomplete="off" style="flex:1 1 220px;" />
         <input id="block_reason_input" type="text" placeholder="Lí do chặn (bắt buộc)" style="flex:2 1 260px;" />
         <button type="button" id="confirm_block_btn" class="primary">Xác nhận</button>
       </div>
+
+      <p id="block_save_status" class="hint-text" role="status">Bấm "Xác nhận" hoặc "Xóa" là lưu ngay.</p>
 
       <h4>Danh sách</h4>
       <div class="table-wrap">
@@ -504,25 +507,64 @@
       syncHiddenFields();
     }
 
-    function addEntry() {
+    const statusEl = document.getElementById("block_save_status");
+    let saveQueue = Promise.resolve();
+
+    function setStatus(text, color) {
+      statusEl.textContent = text;
+      statusEl.style.color = color;
+    }
+
+    // Lưu lên Server; các lần bấm liên tiếp được gửi lần lượt để không ghi đè nhau
+    function saveBlockList() {
+      syncHiddenFields();
+      const body = JSON.stringify({
+        csrf_token: policyForm.elements["csrf_token"].value,
+        device_id: policyForm.elements["device_id"].value,
+        blocked_domains: entries.filter((e) => e.kind === "domain").map((e) => e.name),
+        blocked_apps: entries.filter((e) => e.kind === "app").map((e) => e.name),
+        domain_reasons: JSON.parse(domReasonsHidden.value),
+        app_reasons: JSON.parse(appReasonsHidden.value),
+      });
+      setStatus("Đang lưu...", "#64748b");
+      saveQueue = saveQueue.then(async () => {
+        try {
+          const res = await fetch("/api/block-list", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "mã lỗi " + res.status);
+          setStatus("Đã lưu (Policy v" + data.policy_version + "). Máy của bé sẽ nhận sau vài giây.", "#16a34a");
+        } catch (err) {
+          setStatus("CHƯA LƯU ĐƯỢC: " + err.message, "#dc2626");
+        }
+      });
+    }
+
+    function addEntry(autoSave = true) {
         const raw = (nameInput.value || "").trim().toLowerCase();
         const reason = (reasonInput.value || "").trim();
         if (!raw || !reason) {
           alert("Vui lòng nhập đầy đủ Tên và Lí do chặn.");
           return false;
         }
-        const kind = raw.endsWith(".exe") ? "app" : "domain";
-        const name = kind === "app" ? normApp(raw) : normDomain(raw);
+        let kind = raw.endsWith(".exe") ? "app" : "domain";
+        let name = kind === "app" ? normApp(raw.split(/[\\/]/).pop()) : normDomain(raw).split(":")[0];
         if (!name) return false;
+        if (kind === "domain" && !name.includes(".")) {
+          // "youtube", "notepad": không có đuôi tên miền nên phải hỏi lại
+          if (!confirm('"' + name + '" không phải tên miền đầy đủ. Chặn ỨNG DỤNG "' + name + '.exe"?\n(Muốn chặn web, chọn Hủy rồi nhập dạng ' + name + '.com)')) return false;
+          kind = "app";
+          name += ".exe";
+        }
         entries = entries.filter((e) => !(e.kind === kind && e.name === name));
         entries.push({ kind, name, reason });
         nameInput.value = "";
         reasonInput.value = "";
         renderTable();
+        if (autoSave) saveBlockList();
         return true;
     }
 
-    if (confirmBtn) confirmBtn.addEventListener("click", addEntry);
+    if (confirmBtn) confirmBtn.addEventListener("click", () => addEntry());
     // Enter trong 2 ô này = thêm vào danh sách, không submit form khi mục chưa được thêm
     [nameInput, reasonInput].forEach((el) => el && el.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); addEntry(); }
@@ -534,13 +576,14 @@
         if (!btn) return;
         entries.splice(Number(btn.dataset.idx), 1);
         renderTable();
+        saveBlockList();
       });
     }
 
     if (policyForm) {
       policyForm.addEventListener("submit", (ev) => {
         // Đã gõ nhưng chưa bấm "Xác nhận": tự thêm, tránh lưu mất mục chặn
-        if ((nameInput.value.trim() || reasonInput.value.trim()) && !addEntry()) {
+        if ((nameInput.value.trim() || reasonInput.value.trim()) && !addEntry(false)) {
           ev.preventDefault();
           return;
         }

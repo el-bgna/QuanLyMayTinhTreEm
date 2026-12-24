@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import Body, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -864,6 +864,30 @@ def decide_link(link_id: int, request: Request, decision: str = Form(...), csrf_
     return RedirectResponse("/dashboard", status_code=302)
 
 
+@app.post("/api/block-list")
+def save_block_list(request: Request, payload: dict = Body(...)):
+    """Lưu ngay danh sách chặn khi phụ huynh bấm Xác nhận hoặc Xóa."""
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết, hãy đăng nhập lại.")
+    verify_form_csrf(request, str(payload.get("csrf_token") or ""))
+    device_id = str(payload.get("device_id") or "")
+    if not device_id or not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Chưa có thiết bị hoặc bạn không quản lý thiết bị này.")
+    body = {k: payload.get(k) or [] for k in ("blocked_domains", "blocked_apps")}
+    body.update({k: payload.get(k) or {} for k in ("domain_reasons", "app_reasons")})
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r = client.put(f"/policy/{device_id}/block-list", headers=server_headers(request, user["email"]), json=body)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Không kết nối được Server.")
+    if r.status_code >= 400:
+        print(f"[dash][BLOCK] Loi {r.status_code} cho {device_id}: {r.text}")
+        detail = "Server chưa có chức năng này, hãy khởi động lại Server." if r.status_code == 404 else f"Server từ chối (mã {r.status_code})."
+        raise HTTPException(status_code=502, detail=detail)
+    return r.json()
+
+
 @app.post("/category-block")
 def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token: str = Form("")):
     user = get_current_user(request)
@@ -895,12 +919,14 @@ def update_policy(
     domain_reasons_json: str = Form("{}"),
     app_reasons_json: str = Form("{}"),
     schedule_7x48_json: str = Form("{}"),
+    device_id: str = Form(""),
 ):
     user = get_current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
-    device_id = SELECTED_DEVICE.get(user["email"])
+    # Lưu đúng thiết bị đang hiển thị trên trang, không phụ thuộc bộ nhớ của Dashboard
+    device_id = device_id or SELECTED_DEVICE.get(user["email"], "")
     if device_id and user_owns_device(user["email"], device_id):
         wd = max(0, int(quota_weekday))
         we = max(0, int(quota_weekend))
@@ -931,6 +957,8 @@ def update_policy(
             )
             if r.status_code >= 400:
                 print(f"[dash][POLICY] Loi {r.status_code} cho {device_id}: {r.text}")
+                raise HTTPException(status_code=502, detail=f"Không lưu được chính sách (mã {r.status_code}).")
+        return RedirectResponse(f"/dashboard?device_id={quote(device_id)}", status_code=302)
     return RedirectResponse("/dashboard", status_code=302)
 
 

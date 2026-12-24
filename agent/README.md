@@ -26,7 +26,7 @@ sc query OGKAgent
 
 - Trạng thái phải là `RUNNING`.
 - File `C:\Program Files\OGK\agent\agent.log` có dòng `Heartbeat OK` và `Da chuyen DNS he thong ve 127.0.0.1`.
-- Thêm một tên miền vào danh sách chặn trên dashboard, bấm **Lưu chính sách mới**, rồi mở lại trình duyệt trên máy trẻ để thử.
+- Thêm một tên miền trên dashboard và bấm **Xác nhận** (lưu ngay). Sau vài giây, `agent.log` phải có dòng `Ap dung policy ... web chan=[...]`. Đóng hẳn trình duyệt trên máy trẻ rồi mở lại để thử.
 
 ## 4. Bật, tắt service
 
