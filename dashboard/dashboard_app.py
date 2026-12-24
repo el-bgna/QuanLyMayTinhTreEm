@@ -6,15 +6,28 @@ from pathlib import Path
 import re
 import secrets
 from typing import Any
+<<<<<<< HEAD
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
 from fastapi import FastAPI, Form, HTTPException, Request
+=======
+from urllib.parse import quote
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError, VerifyMismatchError
+from fastapi import Body, FastAPI, Form, HTTPException, Request
+>>>>>>> them-enroll-code-and-fix-agent
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
 
+<<<<<<< HEAD
+=======
+from server.dashboard_key import load_dashboard_key
+
+>>>>>>> them-enroll-code-and-fix-agent
 BASE_DIR = Path(__file__).resolve().parent
 AUTH_STORE_PATH = BASE_DIR / "auth_store.json"
 SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8000")
@@ -93,7 +106,10 @@ def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, st
 
 USERS, SESSIONS = load_auth_store()
 SELECTED_DEVICE: dict[str, str] = {}
+<<<<<<< HEAD
 QUOTA_BY_DEVICE: dict[str, dict[str, int]] = {}
+=======
+>>>>>>> them-enroll-code-and-fix-agent
 
 
 def render_page(
@@ -140,12 +156,79 @@ def get_current_user(request: Request) -> dict[str, Any] | None:
 
 
 def get_client_ip(request: Request) -> str:
+<<<<<<< HEAD
     xff = request.headers.get("x-forwarded-for")
     if xff:
         return xff.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
 
+=======
+    return request.client.host if request.client else "unknown"
+
+
+def server_headers(request: Request | None = None, actor: str = "dashboard") -> dict[str, str]:
+    headers = {"X-OGK-Dashboard-Key": load_dashboard_key(), "X-OGK-Actor": quote(actor)}
+    if request is not None:
+        headers["X-OGK-Client-IP"] = get_client_ip(request)
+    return headers
+
+
+def fetch_children(client: httpx.Client, user_email: str) -> list[dict[str, Any]]:
+    response = client.get("/children", params={"parent_email": user_email})
+    return response.json() if response.status_code == 200 else []
+
+
+def user_owns_device(user_email: str, device_id: str) -> bool:
+    """Chỉ cho thao tác trên thiết bị của con mình hoặc con đã được chia sẻ."""
+    try:
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r = client.get("/devices", params={"parent_email": user_email})
+            return r.status_code == 200 and any(d.get("device_id") == device_id for d in r.json())
+    except httpx.HTTPError:
+        return False
+
+
+def request_device_link(request: Request, email: str, device_id: str, password_hash: str) -> str | None:
+    """Gửi yêu cầu liên kết bằng ID thiết bị. Trả về thông báo lỗi, hoặc None nếu thành công."""
+    try:
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r = client.post(
+                "/device-links",
+                headers=server_headers(request, email),
+                json={"parent_email": email, "device_id": device_id, "password_hash": password_hash},
+            )
+    except httpx.HTTPError:
+        return "Không kết nối được Server, vui lòng thử lại."
+    if r.status_code in (200, 201):
+        return None
+    if r.status_code == 404:
+        return "Không tìm thấy thiết bị với ID này."
+    if r.status_code == 409:
+        return "Tài khoản của bạn đã quản lý thiết bị này."
+    return "Không gửi được yêu cầu liên kết."
+
+
+def build_logs_view(client: httpx.Client, child_id: int | None) -> list[dict[str, Any]]:
+    if child_id is None:
+        return []
+    response = client.get("/audit-logs", params={"child_id": child_id, "limit": 50}, headers=server_headers())
+    if response.status_code != 200:
+        return []
+    return [
+        {
+            "created_at": parse_dt(item.get("created_at")).astimezone(),
+            "actor": item.get("actor") or "-",
+            "ip_address": item.get("ip") or "-",
+            "field_changed": item.get("label") or item.get("action") or "-",
+            "old_value": item.get("old_value") or "-",
+            "new_value": item.get("new_value") or "-",
+        }
+        for item in response.json()
+    ]
+
+
+>>>>>>> them-enroll-code-and-fix-agent
 def verify_form_csrf(request: Request, csrf_token: str) -> None:
     rec = get_session_record(request)
     expected = (rec or {}).get("csrf", "")
@@ -211,6 +294,11 @@ def parse_dt(val: str | None) -> datetime:
 
 
 def get_active_quota(child_data: dict[str, Any]) -> int:
+<<<<<<< HEAD
+=======
+    if child_data.get("daily_limit_today") is not None:
+        return int(child_data["daily_limit_today"])
+>>>>>>> them-enroll-code-and-fix-agent
     is_weekend = datetime.now().weekday() >= 5
     return (
         int(child_data["daily_quota_weekend_min"])
@@ -248,11 +336,30 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     devices: list[dict[str, Any]] = []
     raw_events: list[dict[str, Any]] = []
     raw_requests: list[dict[str, Any]] = []
+<<<<<<< HEAD
     raw_logs: list[dict[str, Any]] = []
     policy_data: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+=======
+    logs_view: list[dict[str, Any]] = []
+    policy_data: dict[str, Any] | None = None
+    stats_data: dict[str, Any] | None = None
+
+    children: list[dict[str, Any]] = []
+    links: dict[str, list] = {"managed": [], "waiting": []}
+
+    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+        try:
+            children = fetch_children(client, user_email)
+            r_links = client.get("/device-links", params={"parent_email": user_email}, headers=server_headers())
+            if r_links.status_code == 200:
+                links = r_links.json()
+        except httpx.HTTPError:
+            children = []
+
+>>>>>>> them-enroll-code-and-fix-agent
         try:
             r_dev = client.get("/devices", params={"parent_email": user_email})
             if r_dev.status_code == 200:
@@ -279,7 +386,14 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
 
         if requested_device_id and requested_device_id in device_ids:
             active_device_id = requested_device_id
+<<<<<<< HEAD
         elif selected_id in device_ids and selected_is_online:
+=======
+        elif selected_id in device_ids and (
+            selected_is_online or selected_dev_obj.get("child_id") != devices[0].get("child_id")
+        ):
+            # Không tự nhảy sang máy của một bé khác khi máy đang chọn bị offline
+>>>>>>> them-enroll-code-and-fix-agent
             active_device_id = selected_id
         else:
             active_device_id = device_ids[0] if device_ids else None
@@ -318,6 +432,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             except httpx.HTTPError:
                 policy_data = None
 
+<<<<<<< HEAD
         try:
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
@@ -331,6 +446,14 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
                 ]
         except httpx.HTTPError:
             raw_logs = []
+=======
+        own_child_id = children[0]["child_id"] if children else None
+        log_child = next((d.get("child_id") for d in devices if d.get("device_id") == active_device_id), own_child_id)
+        try:
+            logs_view = build_logs_view(client, log_child)
+        except httpx.HTTPError:
+            logs_view = []
+>>>>>>> them-enroll-code-and-fix-agent
 
     active_device = next(
         (d for d in devices if d.get("device_id") == active_device_id), None
@@ -340,6 +463,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         if policy_data and policy_data.get("daily_limit_minutes") is not None
         else 120
     )
+<<<<<<< HEAD
     is_weekend_now = datetime.now().weekday() >= 5
 
     if policy_data and policy_data.get("daily_limit_minutes") is not None:
@@ -359,6 +483,13 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             weekend_limit = server_daily_limit
 
     effective_daily_limit = weekend_limit if is_weekend_now else weekday_limit
+=======
+
+    effective_daily_limit = server_daily_limit
+    if policy_data:
+        weekday_limit = int(policy_data.get("quota_weekday", server_daily_limit))
+        weekend_limit = int(policy_data.get("quota_weekend", server_daily_limit))
+>>>>>>> them-enroll-code-and-fix-agent
 
     blocked_domains_list = policy_data.get("blocked_domains", []) if policy_data else []
     blocked_apps_list = policy_data.get("blocked_apps", []) if policy_data else []
@@ -485,6 +616,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             }
         )
 
+<<<<<<< HEAD
     ACTION_LABELS = {
         "update_policy": "Cập nhật quy tắc & hạn mức",
         "ws_cmd_lock_now": "Khóa máy từ xa",
@@ -533,6 +665,15 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     default_child_id = int(user_info.get("child_id") or 1)
     child = {
         "id": active_device.get("child_id", default_child_id) if active_device else default_child_id,
+=======
+    # 0 = chưa có hồ sơ nào; tuyệt đối không mặc định sang hồ sơ số 1 của người khác
+    current_child_id = int(active_device["child_id"] if active_device else (log_child or 0))
+    current_child = next((c for c in children if c.get("child_id") == current_child_id), {})
+    child_label = current_child.get("name") or user_info.get("child_name") or "Hồ sơ của bé"
+    child = {
+        "id": current_child_id,
+        "is_owner": bool(current_child.get("is_owner")),
+>>>>>>> them-enroll-code-and-fix-agent
         "device_id": active_device_id,
         "name": (
             f"{child_label} — {active_device['hostname']}"
@@ -542,16 +683,28 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "policy_version": policy_data.get("policy_version", 1) if policy_data else 1,
         "daily_quota_weekday_min": weekday_limit,
         "daily_quota_weekend_min": weekend_limit,
+<<<<<<< HEAD
+=======
+        "daily_limit_today": effective_daily_limit,
+>>>>>>> them-enroll-code-and-fix-agent
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
         "domain_reasons": domain_reasons_map,
         "app_reasons": app_reasons_map,
+<<<<<<< HEAD
+=======
+        "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
+>>>>>>> them-enroll-code-and-fix-agent
         "schedule_7x48": policy_data.get("schedule_7x48", {}) if policy_data else {},
     }
 
     return {
         "child": child,
         "devices": devices,
+<<<<<<< HEAD
+=======
+        "links": links,
+>>>>>>> them-enroll-code-and-fix-agent
         "total_minutes": total_sec // 60,
         "used_seconds": total_sec,
         "remaining_seconds": remaining_seconds,
@@ -590,7 +743,13 @@ def signup(
     email: str = Form(...),
     password: str = Form(...),
     confirm_password: str = Form(...),
+<<<<<<< HEAD
     child_name: str = Form(...),
+=======
+    child_name: str = Form(""),
+    pair_mode: str = Form("new"),
+    device_id: str = Form(""),
+>>>>>>> them-enroll-code-and-fix-agent
 ):
     clean_email = email.strip().lower()
     if clean_email in USERS:
@@ -619,7 +778,21 @@ def signup(
         )
 
     clean_child_name = child_name.strip()
+<<<<<<< HEAD
     if not clean_child_name:
+=======
+    link_existing = pair_mode == "existing"
+    clean_device_id = device_id.strip().lower()
+    if link_existing and not clean_device_id:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": "Vui lòng nhập ID thiết bị."},
+            status_code=400,
+        )
+
+    if not link_existing and not clean_child_name:
+>>>>>>> them-enroll-code-and-fix-agent
         return render_page(
             request,
             "signup.html",
@@ -631,6 +804,7 @@ def signup(
     password_hash = hash_password(password)
 
     created_child_id: int | None = None
+<<<<<<< HEAD
     try:
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
             r_reg = client.post(
@@ -645,6 +819,29 @@ def signup(
                 created_child_id = r_reg.json().get("child_id")
     except httpx.HTTPError:
         created_child_id = None
+=======
+    if link_existing:
+        link_error = request_device_link(request, clean_email, clean_device_id, password_hash)
+        if link_error:
+            return render_page(request, "signup.html", {"user": None, "error": link_error}, status_code=400)
+        clean_child_name = ""
+    else:
+        try:
+            with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+                r_reg = client.post(
+                    "/auth/register-parent",
+                    headers=server_headers(request, clean_email),
+                    json={
+                        "email": clean_email,
+                        "password_hash": password_hash,
+                        "child_name": clean_child_name,
+                    },
+                )
+                if r_reg.status_code in (200, 201):
+                    created_child_id = r_reg.json().get("child_id")
+        except httpx.HTTPError:
+            created_child_id = None
+>>>>>>> them-enroll-code-and-fix-agent
 
     USERS[clean_email] = {
         "id": next_id,
@@ -659,7 +856,11 @@ def signup(
     SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
     save_auth_store(USERS, SESSIONS)
 
+<<<<<<< HEAD
     resp = RedirectResponse("/dashboard", status_code=302)
+=======
+    resp = RedirectResponse("/dashboard" if link_existing else "/dashboard?pair=new", status_code=302)
+>>>>>>> them-enroll-code-and-fix-agent
     resp.set_cookie(
         "ogk_dash_session",
         token,
@@ -773,7 +974,17 @@ def live_feeds(request: Request):
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
+<<<<<<< HEAD
 def parent_dashboard(request: Request, device_id: str | None = None):
+=======
+def parent_dashboard(
+    request: Request,
+    device_id: str | None = None,
+    pair: str | None = None,
+    link_error: str | None = None,
+    link_sent: int = 0,
+):
+>>>>>>> them-enroll-code-and-fix-agent
     rec = get_session_record(request)
     user = get_current_user(request)
     if not user or not rec:
@@ -782,10 +993,96 @@ def parent_dashboard(request: Request, device_id: str | None = None):
     return render_page(
         request,
         "parent_dashboard.html",
+<<<<<<< HEAD
         {"user": user, "csrf_token": rec["csrf"], **data},
     )
 
 
+=======
+        {
+            "user": user,
+            "csrf_token": rec["csrf"],
+            "auto_pair": pair == "new",
+            "link_error": link_error,
+            "link_sent": bool(link_sent),
+            **data,
+        },
+    )
+
+
+@app.post("/device-links")
+def link_existing_device(request: Request, device_id: str = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    error = request_device_link(request, user["email"], device_id.strip().lower(), user.get("password_hash", ""))
+    target = f"/dashboard?link_error={quote(error)}" if error else "/dashboard?link_sent=1"
+    return RedirectResponse(target, status_code=302)
+
+
+@app.post("/device-links/{link_id}/decide")
+def decide_link(link_id: int, request: Request, decision: str = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    try:
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            client.post(
+                f"/device-links/{link_id}/decision",
+                headers=server_headers(request, user["email"]),
+                json={"parent_email": user["email"], "decision": decision},
+            )
+    except httpx.HTTPError:
+        pass
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/api/block-list")
+def save_block_list(request: Request, payload: dict = Body(...)):
+    """Lưu ngay danh sách chặn khi phụ huynh bấm Xác nhận hoặc Xóa."""
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết, hãy đăng nhập lại.")
+    verify_form_csrf(request, str(payload.get("csrf_token") or ""))
+    device_id = str(payload.get("device_id") or "")
+    if not device_id or not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Chưa có thiết bị hoặc bạn không quản lý thiết bị này.")
+    body = {k: payload.get(k) or [] for k in ("blocked_domains", "blocked_apps")}
+    body.update({k: payload.get(k) or {} for k in ("domain_reasons", "app_reasons")})
+    try:
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r = client.put(f"/policy/{device_id}/block-list", headers=server_headers(request, user["email"]), json=body)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Không kết nối được Server.")
+    if r.status_code >= 400:
+        print(f"[dash][BLOCK] Loi {r.status_code} cho {device_id}: {r.text}")
+        detail = "Server chưa có chức năng này, hãy khởi động lại Server." if r.status_code == 404 else f"Server từ chối (mã {r.status_code})."
+        raise HTTPException(status_code=502, detail=detail)
+    return r.json()
+
+
+@app.post("/category-block")
+def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id and user_owns_device(user["email"], device_id):
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r = client.put(
+                f"/policy/{device_id}/category-block",
+                headers=server_headers(request, user["email"]),
+                json={"enabled": bool(enabled)},
+            )
+            if r.status_code >= 400:
+                print(f"[dash][CATEGORY] Loi {r.status_code} cho {device_id}: {r.text}")
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+>>>>>>> them-enroll-code-and-fix-agent
 @app.post("/children/{child_id}/policy")
 def update_policy(
     child_id: int,
@@ -798,16 +1095,28 @@ def update_policy(
     domain_reasons_json: str = Form("{}"),
     app_reasons_json: str = Form("{}"),
     schedule_7x48_json: str = Form("{}"),
+<<<<<<< HEAD
+=======
+    device_id: str = Form(""),
+>>>>>>> them-enroll-code-and-fix-agent
 ):
     user = get_current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
+<<<<<<< HEAD
     device_id = SELECTED_DEVICE.get(user["email"])
     if device_id:
         wd = max(0, int(quota_weekday))
         we = max(0, int(quota_weekend))
         QUOTA_BY_DEVICE[device_id] = {"weekday": wd, "weekend": we}
+=======
+    # Lưu đúng thiết bị đang hiển thị trên trang, không phụ thuộc bộ nhớ của Dashboard
+    device_id = device_id or SELECTED_DEVICE.get(user["email"], "")
+    if device_id and user_owns_device(user["email"], device_id):
+        wd = max(0, int(quota_weekday))
+        we = max(0, int(quota_weekend))
+>>>>>>> them-enroll-code-and-fix-agent
         effective_limit = we if datetime.now().weekday() >= 5 else wd
         dom_list = [_normalize_domain_key(d) for d in parse_csv_list(blocked_domains)]
         dom_list = [d for d in dom_list if d]
@@ -815,10 +1124,20 @@ def update_policy(
         dom_reasons = _parse_reasons_json(domain_reasons_json, is_domain=True)
         app_reasons = _parse_reasons_json(app_reasons_json, is_domain=False)
 
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
             r = client.put(
                 f"/policy/{device_id}",
                 json={
+=======
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r = client.put(
+                f"/policy/{device_id}",
+                headers=server_headers(request, user["email"]),
+                json={
+                    "quota_weekday": wd,
+                    "quota_weekend": we,
+>>>>>>> them-enroll-code-and-fix-agent
                     "daily_limit_minutes": effective_limit,
                     "schedule_7x48": json.loads(schedule_7x48_json or "{}") if schedule_7x48_json else {},
                     "blocked_domains": dom_list,
@@ -832,6 +1151,11 @@ def update_policy(
             )
             if r.status_code >= 400:
                 print(f"[dash][POLICY] Loi {r.status_code} cho {device_id}: {r.text}")
+<<<<<<< HEAD
+=======
+                raise HTTPException(status_code=502, detail=f"Không lưu được chính sách (mã {r.status_code}).")
+        return RedirectResponse(f"/dashboard?device_id={quote(device_id)}", status_code=302)
+>>>>>>> them-enroll-code-and-fix-agent
     return RedirectResponse("/dashboard", status_code=302)
 
 
@@ -847,12 +1171,24 @@ def send_device_command(
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
+<<<<<<< HEAD
     if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
         payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
         try:
             with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
                 r = client.post(
                     f"/commands/{device_id}",
+=======
+    if not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý thiết bị này.")
+    if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
+        payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
+        try:
+            with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+                r = client.post(
+                    f"/commands/{device_id}",
+                    headers=server_headers(request, user["email"]),
+>>>>>>> them-enroll-code-and-fix-agent
                     json={
                         "action": action,
                         "payload": payload,
@@ -878,11 +1214,26 @@ def decide_request(
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
+<<<<<<< HEAD
+=======
+    try:
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            r_all = client.get("/requests")
+            target = next((x for x in r_all.json() if x.get("id") == req_id), None)
+    except httpx.HTTPError:
+        target = None
+    if not target or not user_owns_device(user["email"], target.get("device_id")):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý yêu cầu này.")
+>>>>>>> them-enroll-code-and-fix-agent
     if decision in {"approved", "rejected"}:
         extra_min = 15
         if decision == "approved":
             try:
+<<<<<<< HEAD
                 with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+=======
+                with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+>>>>>>> them-enroll-code-and-fix-agent
                     r_list = client.get("/requests")
                     if r_list.status_code == 200:
                         matched = next(
@@ -896,6 +1247,10 @@ def decide_request(
                             extra_min = _extract_minutes_from_target(matched.get("target"))
                     client.post(
                         f"/requests/{req_id}/decision",
+<<<<<<< HEAD
+=======
+                        headers=server_headers(request, user["email"]),
+>>>>>>> them-enroll-code-and-fix-agent
                         json={
                             "decision": decision,
                             "extra_minutes": extra_min,
@@ -908,9 +1263,16 @@ def decide_request(
                 pass
         else:
             try:
+<<<<<<< HEAD
                 with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
                     client.post(
                         f"/requests/{req_id}/decision",
+=======
+                with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+                    client.post(
+                        f"/requests/{req_id}/decision",
+                        headers=server_headers(request, user["email"]),
+>>>>>>> them-enroll-code-and-fix-agent
                         json={
                             "decision": decision,
                             "extra_minutes": 0,
@@ -930,6 +1292,7 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
     verify_form_csrf(request, csrf_token)
 
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
             r_dev = client.get("/devices", params={"parent_email": user["email"]})
             if r_dev.status_code == 200:
@@ -938,6 +1301,12 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
                         QUOTA_BY_DEVICE.pop(d.get("device_id", ""), None)
             client.delete(
                 f"/children/{child_id}/data",
+=======
+        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+            client.delete(
+                f"/children/{child_id}/data",
+                headers=server_headers(request, user["email"]),
+>>>>>>> them-enroll-code-and-fix-agent
                 params={"parent_email": user["email"], "client_ip": get_client_ip(request)},
             )
     except httpx.HTTPError:
@@ -954,13 +1323,27 @@ def create_enroll_code_for_user(request: Request):
     user_email = user["email"]
     child_id: int | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+=======
+    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+>>>>>>> them-enroll-code-and-fix-agent
         try:
             r_children = client.get("/children", params={"parent_email": user_email})
             if r_children.status_code == 200:
                 children = r_children.json()
                 if children:
                     preferred_id = USERS.get(user_email, {}).get("child_id")
+<<<<<<< HEAD
+=======
+                    selected = SELECTED_DEVICE.get(user_email)
+                    r_dev = client.get("/devices", params={"parent_email": user_email})
+                    if selected and r_dev.status_code == 200:
+                        preferred_id = next(
+                            (d.get("child_id") for d in r_dev.json() if d.get("device_id") == selected),
+                            preferred_id,
+                        )
+>>>>>>> them-enroll-code-and-fix-agent
                     matched = next(
                         (c for c in children if preferred_id and int(c.get("child_id", -1)) == int(preferred_id)),
                         children[0],
@@ -969,13 +1352,33 @@ def create_enroll_code_for_user(request: Request):
         except httpx.HTTPError:
             child_id = None
 
+<<<<<<< HEAD
         if child_id is None and USERS.get(user_email, {}).get("child_id"):
             child_id = int(USERS[user_email]["child_id"])
+=======
+        if child_id is None:
+            # Server chưa có hồ sơ (ví dụ vừa xóa database): đăng ký lại
+            info = USERS.get(user_email, {})
+            try:
+                r_reg = client.post(
+                    "/auth/register-parent",
+                    headers=server_headers(request, user_email),
+                    json={"email": user_email, "password_hash": info.get("password_hash", ""), "child_name": info.get("child_name") or "Bé"},
+                )
+                if r_reg.status_code in (200, 201):
+                    child_id = int(r_reg.json()["child_id"])
+            except httpx.HTTPError:
+                child_id = None
+>>>>>>> them-enroll-code-and-fix-agent
 
         if child_id is None:
             return {"error": "Không tìm thấy hồ sơ trẻ thuộc tài khoản này trên Server."}
 
+<<<<<<< HEAD
         r_code = client.post("/enroll-codes", json={"child_id": child_id})
+=======
+        r_code = client.post("/enroll-codes", json={"child_id": child_id}, headers=server_headers(request, user_email))
+>>>>>>> them-enroll-code-and-fix-agent
         if r_code.status_code in (200, 201):
             return r_code.json()
 
@@ -1028,7 +1431,13 @@ def _serialize_child_view_payload(
                     else str(log.get("created_at") or "")
                 ),
                 "actor": log.get("actor") or "",
+<<<<<<< HEAD
                 "field_changed": log.get("field_changed") or "",
+=======
+                "ip_address": log.get("ip_address") or "-",
+                "field_changed": log.get("field_changed") or "",
+                "old_value": log.get("old_value") or "-",
+>>>>>>> them-enroll-code-and-fix-agent
                 "new_value": log.get("new_value") or "",
             }
             for log in logs
@@ -1058,14 +1467,29 @@ def api_child_view(request: Request, device_id: str | None = None):
 
 
 @app.get("/api/child-view/{device_id}")
+<<<<<<< HEAD
 def api_child_view_by_device(device_id: str):
     raw_events: list[dict[str, Any]] = []
     raw_logs: list[dict[str, Any]] = []
+=======
+def api_child_view_by_device(device_id: str, request: Request):
+    user = get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý thiết bị này.")
+    raw_events: list[dict[str, Any]] = []
+    logs_view: list[dict[str, Any]] = []
+>>>>>>> them-enroll-code-and-fix-agent
     policy_data: dict[str, Any] | None = None
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+=======
+    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+>>>>>>> them-enroll-code-and-fix-agent
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:
@@ -1079,10 +1503,14 @@ def api_child_view_by_device(device_id: str):
             r_st = client.get(f"/stats/{device_id}", params={"days": 7})
             if r_st.status_code == 200:
                 stats_data = r_st.json()
+<<<<<<< HEAD
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
                 child_target = f"child:{device_info.get('child_id')}" if device_info else ""
                 raw_logs = [x for x in r_log.json() if x.get("target") in (device_id, child_target)]
+=======
+            logs_view = build_logs_view(client, device_info.get("child_id") if device_info else None)
+>>>>>>> them-enroll-code-and-fix-agent
         except httpx.HTTPError:
             pass
 
@@ -1111,6 +1539,7 @@ def api_child_view_by_device(device_id: str):
             }
         )
 
+<<<<<<< HEAD
     ACTION_LABELS = {
         "update_policy": "Cập nhật quy tắc & hạn mức",
         "ws_cmd_lock_now": "Khóa máy từ xa",
@@ -1136,6 +1565,8 @@ def api_child_view_by_device(device_id: str):
             }
         )
 
+=======
+>>>>>>> them-enroll-code-and-fix-agent
     now_utc = datetime.now(timezone.utc)
     last_seen_dt = parse_dt(device_info.get("last_seen")) if device_info.get("last_seen") else None
     if last_seen_dt and last_seen_dt.tzinfo is None:
@@ -1146,7 +1577,11 @@ def api_child_view_by_device(device_id: str):
     child = {
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
+<<<<<<< HEAD
         "name": device_info.get("hostname") or "Thiết bị của em",
+=======
+        "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
+>>>>>>> them-enroll-code-and-fix-agent
         "daily_quota_weekday_min": daily_limit,
         "daily_quota_weekend_min": daily_limit,
     }
@@ -1200,13 +1635,27 @@ def child_view(request: Request):
 
 @app.get("/child-view/{device_id}", response_class=HTMLResponse)
 def child_view_by_device(device_id: str, request: Request):
+<<<<<<< HEAD
     raw_events: list[dict[str, Any]] = []
     raw_logs: list[dict[str, Any]] = []
+=======
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    if not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý thiết bị này.")
+    raw_events: list[dict[str, Any]] = []
+    logs_view: list[dict[str, Any]] = []
+>>>>>>> them-enroll-code-and-fix-agent
     policy_data: dict[str, Any] | None = None
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+=======
+    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+>>>>>>> them-enroll-code-and-fix-agent
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:
@@ -1220,10 +1669,14 @@ def child_view_by_device(device_id: str, request: Request):
             r_st = client.get(f"/stats/{device_id}", params={"days": 7})
             if r_st.status_code == 200:
                 stats_data = r_st.json()
+<<<<<<< HEAD
             r_log = client.get("/audit-logs", params={"limit": 50})
             if r_log.status_code == 200:
                 child_target = f"child:{device_info.get('child_id')}" if device_info else ""
                 raw_logs = [x for x in r_log.json() if x.get("target") in (device_id, child_target)]
+=======
+            logs_view = build_logs_view(client, device_info.get("child_id") if device_info else None)
+>>>>>>> them-enroll-code-and-fix-agent
         except httpx.HTTPError:
             pass
 
@@ -1251,6 +1704,7 @@ def child_view_by_device(device_id: str, request: Request):
             }
         )
 
+<<<<<<< HEAD
     ACTION_LABELS = {
         "update_policy": "Cập nhật quy tắc & hạn mức",
         "ws_cmd_lock_now": "Khóa máy từ xa",
@@ -1282,6 +1736,12 @@ def child_view_by_device(device_id: str, request: Request):
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
         "name": device_info.get("hostname") or "Thiết bị của em",
+=======
+    child = {
+        "id": device_info.get("child_id", 1),
+        "device_id": device_id,
+        "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
+>>>>>>> them-enroll-code-and-fix-agent
         "daily_quota_weekday_min": daily_limit,
         "daily_quota_weekend_min": daily_limit,
     }

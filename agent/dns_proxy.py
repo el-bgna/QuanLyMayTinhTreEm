@@ -5,6 +5,11 @@ import threading
 import time
 from typing import Callable, Iterable
 
+<<<<<<< HEAD
+=======
+from categorizer import DomainCategorizer
+
+>>>>>>> them-enroll-code-and-fix-agent
 ALWAYS_ALLOW_SUFFIXES = (
     ".edu.vn",
     ".gov.vn",
@@ -124,7 +129,13 @@ class LocalDNSProxy:
         self.log_cooldown_sec = log_cooldown_sec
         self._max_workers = max(4, int(max_workers))
         self._blocked_domains: set[str] = set()
+<<<<<<< HEAD
         self._safesearch_enabled: bool = True
+=======
+        self._category_block_enabled = True
+        self._safesearch_enabled: bool = True
+        self.categorizer = DomainCategorizer()
+>>>>>>> them-enroll-code-and-fix-agent
         self._last_logged: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -156,11 +167,19 @@ class LocalDNSProxy:
             self.upstream_list = cleaned
             self.upstream_dns = cleaned[0]
 
+<<<<<<< HEAD
     def update_policy(self, blocked_domains: Iterable[str], safesearch_enabled: bool = True) -> None:
+=======
+    def update_policy(self, blocked_domains: Iterable[str], safesearch_enabled: bool = True, category_block_enabled: bool = True) -> None:
+>>>>>>> them-enroll-code-and-fix-agent
         cleaned = {_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}
         with self._lock:
             self._blocked_domains = cleaned
             self._safesearch_enabled = bool(safesearch_enabled)
+<<<<<<< HEAD
+=======
+            self._category_block_enabled = bool(category_block_enabled)
+>>>>>>> them-enroll-code-and-fix-agent
 
     def _emit_event(self, ev_type: str, domain: str) -> None:
         if not self.on_event:
@@ -188,7 +207,13 @@ class LocalDNSProxy:
         if not d or self._is_always_allowed(d):
             return False
         with self._lock:
+<<<<<<< HEAD
             return any(d == r or d.endswith("." + r) for r in self._blocked_domains)
+=======
+            if any(d == r or d.endswith("." + r) for r in self._blocked_domains):
+                return True
+        return self.categorizer.is_blocked(d, self._category_block_enabled)
+>>>>>>> them-enroll-code-and-fix-agent
 
     def _get_safesearch_target(self, domain: str) -> str | None:
         with self._lock:

@@ -1,7 +1,18 @@
+<<<<<<< HEAD
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 SQLALCHEMY_DATABASE_URL = "sqlite:///./server/ogk_server.db"
+=======
+import os
+from pathlib import Path
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker, declarative_base
+
+# Đường dẫn tuyệt đối: chạy từ thư mục nào cũng dùng đúng một database
+SQLALCHEMY_DATABASE_URL = os.getenv("OGK_DB_URL") or f"sqlite:///{(Path(__file__).resolve().parent / 'ogk_server.db').as_posix()}"
+>>>>>>> them-enroll-code-and-fix-agent
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,

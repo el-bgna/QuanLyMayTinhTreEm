@@ -19,6 +19,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       deviceToken: deviceToken.value.trim(),
       enabled: enabled.checked
     });
+<<<<<<< HEAD
     status.textContent = "Đã lưu cấu hình.";
+=======
+    document.getElementById("status").textContent = "Đã lưu cấu hình.";
+>>>>>>> them-enroll-code-and-fix-agent
   });
 });

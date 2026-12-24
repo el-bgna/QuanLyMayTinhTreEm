@@ -93,9 +93,17 @@
 
   <div class="card">
     <h3>🌐 Các trang web em đã ghé thăm</h3>
+<<<<<<< HEAD
     <div class="table-wrap">
       <table>
         <thead><tr><th>Minh họa</th><th>Địa chỉ trang web</th><th>Trạng thái</th></tr></thead>
+=======
+    <p class="hint-text">Lọc theo nhóm trang web: {{ "đang bật" if child.category_block_enabled else "đang tắt" }}</p>
+    <p class="hint-text" id="cv-category-summary">{% for c in (stats.category_summary or []) %}{{ c.label }}: {{ c.query_count }} lượt{% if not loop.last %} · {% endif %}{% endfor %}</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Minh họa</th><th>Địa chỉ trang web</th><th>Phân loại</th><th>Trạng thái</th></tr></thead>
+>>>>>>> them-enroll-code-and-fix-agent
         <tbody id="cv-domains-body">
           {% set doms = stats.top_domains if stats and stats.top_domains else [] %}
           {% for d in doms %}
@@ -108,13 +116,21 @@
               {% endif %}
             </td>
             <td><strong>{{ d.domain }}</strong></td>
+<<<<<<< HEAD
+=======
+            <td>{{ d.category_label }}</td>
+>>>>>>> them-enroll-code-and-fix-agent
             <td>
               {% if d.blocked_count and d.blocked_count > 0 %}Trang này đang tạm khóa theo quy định của ba mẹ ({{ d.blocked_count }} lần)
               {% else %}Đã truy cập bình thường ({{ d.query_count }} lượt){% endif %}
             </td>
           </tr>
           {% else %}
+<<<<<<< HEAD
           <tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
+=======
+          <tr><td colspan="4" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>
+>>>>>>> them-enroll-code-and-fix-agent
           {% endfor %}
         </tbody>
       </table>
@@ -154,6 +170,7 @@
     </div>
   </div>
 
+<<<<<<< HEAD
   <div class="card">
     <h3>💬 Thay đổi từ ba mẹ hôm nay</h3>
     <div class="table-wrap">
@@ -170,6 +187,28 @@
           </tr>
           {% else %}
           <tr><td colspan="2" class="hint-text">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>
+=======
+</div>
+
+<div>
+  <div class="card">
+    <h3>💬 Nhật ký thay đổi luật</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Lúc</th><th>Ai</th><th>Từ IP</th><th>Việc đã làm</th><th>Trước</th><th>Sau</th></tr></thead>
+        <tbody id="cv-changes-body">
+          {% for log in logs %}
+          <tr>
+            <td>{{ log.created_at.strftime("%d/%m %H:%M") }}</td>
+            <td>{{ log.actor }}</td>
+            <td>{{ log.ip_address }}</td>
+            <td><strong>{{ log.field_changed }}</strong></td>
+            <td>{{ log.old_value }}</td>
+            <td>{{ log.new_value }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="hint-text">Chưa có thay đổi nào.</td></tr>
+>>>>>>> them-enroll-code-and-fix-agent
           {% endfor %}
         </tbody>
       </table>
@@ -235,6 +274,7 @@
     }
     return "";
   }
+<<<<<<< HEAD
   function formatParentChange(c) {
     var action = String((c && (c.action || c.field_changed)) || "").trim();
     var raw = String((c && (c.new_value || c.detail)) || "").trim();
@@ -258,6 +298,8 @@
     else if (raw && raw !== action && raw !== title && !/^[a-z0-9_]+$/i.test(raw)) detail = raw;
     return { title: title, detail: detail };
   }
+=======
+>>>>>>> them-enroll-code-and-fix-agent
   function applyBar(pct) {
     var bar = document.getElementById("child-usage-bar");
     if (!bar) return;
@@ -270,12 +312,21 @@
     if (!body) return;
     var list = Array.isArray(changes) ? changes : [];
     body.innerHTML = list.length
+<<<<<<< HEAD
       ? list.map(function (c) {
           var info = formatParentChange(c);
           var sub = info.detail ? '<div class="hint-text" style="font-size:12px;">Chi tiết: ' + esc(info.detail) + "</div>" : "";
           return '<tr><td style="width:95px;">' + esc(fmtDateTime(c.created_at)) + "</td><td><strong>" + esc(info.title) + "</strong>" + sub + "</td></tr>";
         }).join("")
       : '<tr><td colspan="2" class="hint-text">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>';
+=======
+      ? list.map(renderChangeRow).join("")
+      : '<tr><td colspan="6" class="hint-text">Chưa có thay đổi nào.</td></tr>';
+  }
+  function renderChangeRow(c) {
+    var cells = [fmtDateTime(c.created_at), c.actor, c.ip_address, c.field_changed, c.old_value, c.new_value];
+    return "<tr><td>" + cells.map(esc).join("</td><td>") + "</td></tr>";
+>>>>>>> them-enroll-code-and-fix-agent
   }
   function renderPayload(d) {
     var stats = d.stats || {};
@@ -318,9 +369,16 @@
             ? '<span style="display:inline-flex; align-items:center; gap:6px; background:#fef3c7; color:#b45309; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🛡️ Tạm chặn</span>'
             : '<span style="display:inline-flex; align-items:center; gap:6px; background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:999px; font-weight:600; font-size:12px;">🌐 Trang web</span>';
           var txt = blk ? ("Trang này đang tạm khóa theo quy định của ba mẹ (" + esc(x.blocked_count) + " lần)") : ("Đã truy cập bình thường (" + esc(x.query_count || 0) + " lượt)");
+<<<<<<< HEAD
           return '<tr><td style="width:90px;">' + badge + "</td><td><strong>" + esc(x.domain) + "</strong></td><td>" + txt + "</td></tr>";
         }).join("")
       : '<tr><td colspan="3" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>';
+=======
+          return '<tr><td style="width:90px;">' + badge + "</td><td><strong>" + esc(x.domain) + "</strong></td><td>" + esc(x.category_label || "") + "</td><td>" + txt + "</td></tr>";
+        }).join("")
+      : '<tr><td colspan="4" class="hint-text">Hôm nay em chưa truy cập trang web nào.</td></tr>';
+    document.getElementById("cv-category-summary").textContent = (stats.category_summary || []).map(function (c) { return c.label + ": " + c.query_count + " lượt"; }).join(" · ");
+>>>>>>> them-enroll-code-and-fix-agent
 
     var appReasons = d.app_reasons || {};
     var domainReasons = d.domain_reasons || {};

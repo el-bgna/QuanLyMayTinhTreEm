@@ -101,11 +101,22 @@
           <tbody id="blocked-body"><tr><td colspan="3" class="muted">Đang tải...</td></tr></tbody>
         </table>
       </div>
+<<<<<<< HEAD
       <div class="card">
         <h3>💬 Thay đổi từ ba mẹ hôm nay</h3>
         <table>
           <thead><tr><th>Lúc</th><th>Ba mẹ đã làm gì?</th></tr></thead>
           <tbody id="changes-body"><tr><td colspan="2" class="muted">Đang tải...</td></tr></tbody>
+=======
+    </div>
+
+    <div>
+      <div class="card" style="margin-bottom:14px; overflow-x:auto;">
+        <h3>💬 Nhật ký thay đổi luật</h3>
+        <table>
+          <thead><tr><th>Lúc</th><th>Ai</th><th>Từ IP</th><th>Việc đã làm</th><th>Trước</th><th>Sau</th></tr></thead>
+          <tbody id="changes-body"><tr><td colspan="6" class="muted">Đang tải...</td></tr></tbody>
+>>>>>>> them-enroll-code-and-fix-agent
         </table>
       </div>
     </div>
@@ -164,6 +175,7 @@
     document.getElementById("notif-msg").textContent = n.message || (n.reason ? ("Lý do: " + n.reason) : "");
     banner.classList.add("show");
   }
+<<<<<<< HEAD
   function formatParentChange(c) {
     var action = String((c && c.action) || "").trim();
     var raw = String((c && (c.new_value || c.detail)) || "").trim();
@@ -186,6 +198,13 @@
     else if (lower.indexOf("xóa") !== -1 && lower.indexOf("sự kiện") !== -1) detail = "Đã dọn bớt nhật ký cũ cho gọn";
     else if (raw && raw !== action && raw !== title) detail = raw;
     return { title: title, detail: detail };
+=======
+  function renderChangeRow(c) {
+    var d = new Date(c.created_at);
+    var when = isNaN(d.getTime()) ? "-" : d.toLocaleString("vi-VN", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    var cells = [when, c.actor, c.ip, c.label, c.old_value, c.new_value];
+    return "<tr><td>" + cells.map(esc).join("</td><td>") + "</td></tr>";
+>>>>>>> them-enroll-code-and-fix-agent
   }
 
   async function refresh() {
@@ -233,7 +252,11 @@
       document.getElementById("domains-body").innerHTML = doms.length
         ? doms.map(function (x) {
             var blk = Number(x.blocked_count || 0) > 0;
+<<<<<<< HEAD
             return '<tr><td><span class="badge ' + (blk ? "b-warn" : "b-ok") + '">' + (blk ? "🛡️ Tạm chặn" : "🌐 Hợp lệ") + "</span></td><td><strong>" + esc(x.domain) + "</strong></td><td>" + (blk ? "Đã chặn " + x.blocked_count + " lần" : (x.query_count || 0) + " lượt") + "</td></tr>";
+=======
+            return '<tr><td><span class="badge ' + (blk ? "b-warn" : "b-ok") + '">' + (blk ? "🛡️ Tạm chặn" : "🌐 Hợp lệ") + "</span></td><td><strong>" + esc(x.domain) + "</strong><br><small>" + esc(x.category_label || "") + "</small></td><td>" + (blk ? "Đã chặn " + x.blocked_count + " lần" : (x.query_count || 0) + " lượt") + "</td></tr>";
+>>>>>>> them-enroll-code-and-fix-agent
           }).join("")
         : '<tr><td colspan="3" class="muted">Chưa có trang web nào được ghi nhận.</td></tr>';
 
@@ -253,12 +276,17 @@
 
       var changes = Array.isArray(d.parent_changes) ? d.parent_changes : [];
       document.getElementById("changes-body").innerHTML = changes.length
+<<<<<<< HEAD
         ? changes.map(function (c) {
             var info = formatParentChange(c);
             var sub = info.detail ? '<div class="muted" style="font-size:12px;margin-top:2px;">Chi tiết: ' + esc(info.detail) + "</div>" : "";
             return "<tr><td>" + esc(fmtTime(c.created_at)) + "</td><td><strong>" + esc(info.title) + "</strong>" + sub + "</td></tr>";
           }).join("")
         : '<tr><td colspan="2" class="muted">Hôm nay ba mẹ chưa thay đổi quy định nào.</td></tr>';
+=======
+        ? changes.map(renderChangeRow).join("")
+        : '<tr><td colspan="6" class="muted">Chưa có thay đổi nào.</td></tr>';
+>>>>>>> them-enroll-code-and-fix-agent
     } catch (err) {
       if (pill) pill.textContent = "Lỗi JS: " + (err && err.message ? err.message : err);
     }

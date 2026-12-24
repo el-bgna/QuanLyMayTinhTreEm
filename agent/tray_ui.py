@@ -1,15 +1,36 @@
 import json
+<<<<<<< HEAD
+=======
+import os
+>>>>>>> them-enroll-code-and-fix-agent
 from pathlib import Path
 import subprocess
 import threading
 import time
+<<<<<<< HEAD
+=======
+import traceback
+>>>>>>> them-enroll-code-and-fix-agent
 import tkinter as tk
 from tkinter import messagebox
 import urllib.request
 import webbrowser
 
+<<<<<<< HEAD
 from PIL import Image, ImageDraw
 import pystray
+=======
+try:
+    from PIL import Image, ImageDraw
+    import pystray
+except ImportError:
+    # pythonw khong co console: ghi lai de biet thieu thu vien nao
+    _log_dir = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "OGK"
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    with open(_log_dir / "tray.log", "a", encoding="utf-8") as _f:
+        _f.write(f"--- {time.ctime()} ---\n{traceback.format_exc()}\n")
+    raise
+>>>>>>> them-enroll-code-and-fix-agent
 
 LOCAL_AGENT_API = "http://127.0.0.1:8765"
 
@@ -22,9 +43,41 @@ def format_hms(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{r:02d}"
 
 
+<<<<<<< HEAD
 class ChildTrayApp:
     def __init__(self):
         self.data_lock = threading.Lock()
+=======
+def report_activity_loop():
+    """Gui thoi gian khong thao tac cho agent (service khong tu do duoc)."""
+    import ctypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    sid = ctypes.c_uint()
+    ctypes.windll.kernel32.ProcessIdToSessionId(ctypes.windll.kernel32.GetCurrentProcessId(), ctypes.byref(sid))
+    while True:
+        try:
+            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+            ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
+            idle = ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+            req = urllib.request.Request(
+                f"{LOCAL_AGENT_API}/user-activity",
+                data=json.dumps({"idle_sec": idle, "session_id": sid.value}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=2).close()
+        except Exception:
+            pass
+        time.sleep(3)
+
+
+class ChildTrayApp:
+    def __init__(self):
+        self.data_lock = threading.Lock()
+        self.device_id = ""
+>>>>>>> them-enroll-code-and-fix-agent
         self.status_data = {
             "remaining_seconds": 0,
             "used_seconds": 0,
@@ -35,7 +88,11 @@ class ChildTrayApp:
             "is_paused": False,
             "recent_usage": [],
         }
+<<<<<<< HEAD
         self.seen_notification_ids: set[int] = set()
+=======
+        self.seen_notification_ids: set[str] = set()
+>>>>>>> them-enroll-code-and-fix-agent
         self.has_initial_sync = False
         self.running = True
         self.icon = None
@@ -45,6 +102,16 @@ class ChildTrayApp:
         self.active_countdown_lbl = None
         self.active_sub_lbl = None
         self.active_win = None
+<<<<<<< HEAD
+=======
+        self.device_id_var = tk.StringVar(master=self.root, value="Đang chờ agent...")
+
+    def copy_device_id(self):
+        if not self.device_id:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.device_id)
+>>>>>>> them-enroll-code-and-fix-agent
 
     def create_icon_image(self, color="#22c55e"):
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -94,6 +161,15 @@ class ChildTrayApp:
                         else:
                             server_used = None
 
+<<<<<<< HEAD
+=======
+                        new_id = str(data.get("device_id") or "")
+                        if new_id and new_id != self.device_id:
+                            self.device_id = new_id
+                            if self.icon:
+                                self.icon.update_menu()
+
+>>>>>>> them-enroll-code-and-fix-agent
                         with self.data_lock:
                             prev_limit = int(self.status_data.get("daily_limit_minutes", 120))
                             new_limit = int(data.get("daily_limit_minutes", prev_limit))
@@ -133,10 +209,17 @@ class ChildTrayApp:
                             if not msg:
                                 continue
                             nid = notif.get("id")
+<<<<<<< HEAD
                             if nid is not None and int(nid) in self.seen_notification_ids:
                                 continue
                             if nid is not None:
                                 self.seen_notification_ids.add(int(nid))
+=======
+                            if nid is not None and str(nid) in self.seen_notification_ids:
+                                continue
+                            if nid is not None:
+                                self.seen_notification_ids.add(str(nid))
+>>>>>>> them-enroll-code-and-fix-agent
                             title = str(notif.get("title") or "Phản hồi từ bố/mẹ")
                             self.root.after(
                                 0,
@@ -217,6 +300,12 @@ class ChildTrayApp:
                     fg="#dc2626",
                 )
 
+<<<<<<< HEAD
+=======
+        if self.device_id and self.device_id_var.get() != self.device_id:
+            self.device_id_var.set(self.device_id)
+
+>>>>>>> them-enroll-code-and-fix-agent
         if self.active_sub_lbl:
             self.active_sub_lbl.config(
                 text=f"(Đã dùng {used_sec // 60} phút / Hạn mức {limit_min} phút mỗi ngày)"
@@ -263,6 +352,12 @@ class ChildTrayApp:
             )
             with urllib.request.urlopen(req, timeout=3) as resp:
                 if resp.status == 200:
+<<<<<<< HEAD
+=======
+                    if not json.loads(resp.read().decode("utf-8")).get("sent_request"):
+                        messagebox.showerror("Chưa gửi được", "Máy chủ chưa nhận được yêu cầu. Em thử lại sau nhé!")
+                        return
+>>>>>>> them-enroll-code-and-fix-agent
                     messagebox.showinfo(
                         "Đã gửi yêu cầu",
                         "Yêu cầu của em đã được gửi tới bố/mẹ. Hãy chờ phản hồi nhé!",
@@ -279,7 +374,11 @@ class ChildTrayApp:
         snap = self._snapshot_status()
         win = tk.Toplevel(self.root)
         win.title("Người bạn đồng hành trên máy tính")
+<<<<<<< HEAD
         win.geometry("460x420")
+=======
+        win.geometry("460x480")
+>>>>>>> them-enroll-code-and-fix-agent
         win.configure(bg="#f8fafc")
         win.resizable(False, False)
         self.active_win = win
@@ -312,6 +411,18 @@ class ChildTrayApp:
             fg="#334155",
         )
         self.active_sub_lbl.pack(pady=(0, 10))
+<<<<<<< HEAD
+=======
+
+        id_frame = tk.Frame(win, bg="#f8fafc")
+        id_frame.pack(padx=20, pady=(0, 6), fill="x")
+        tk.Label(id_frame, text="Mã thiết bị (device_id):", font=("Segoe UI", 9, "bold"),
+                 bg="#f8fafc", fg="#334155").pack(anchor="w")
+        tk.Entry(id_frame, textvariable=self.device_id_var, state="readonly",
+                 font=("Consolas", 9), width=40).pack(side="left", fill="x", expand=True)
+        tk.Button(id_frame, text="Sao chép", font=("Segoe UI", 9), cursor="hand2",
+                  command=self.copy_device_id).pack(side="left", padx=(6, 0))
+>>>>>>> them-enroll-code-and-fix-agent
         self.refresh_open_window_labels()
 
         btn_style = {"font": ("Segoe UI", 10, "bold"), "width": 38, "pady": 6, "cursor": "hand2"}
@@ -618,8 +729,18 @@ class ChildTrayApp:
     def run(self):
         t = threading.Thread(target=self.fetch_local_status, daemon=True)
         t.start()
+<<<<<<< HEAD
 
         menu = pystray.Menu(
+=======
+        threading.Thread(target=report_activity_loop, daemon=True).start()
+
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                lambda _item: f"ID: {self.device_id or 'đang chờ agent...'} (bấm để sao chép)",
+                lambda: self.root.after(0, self.copy_device_id),
+            ),
+>>>>>>> them-enroll-code-and-fix-agent
             pystray.MenuItem("Mở bảng theo dõi của em", lambda: self.root.after(0, self.open_main_window), default=True),
             pystray.MenuItem("Xin thêm giờ", lambda: self.root.after(0, self.prompt_extra_time)),
             pystray.MenuItem("Hôm nay em đã dùng gì?", lambda: self.root.after(0, self.open_usage_window)),
@@ -633,6 +754,39 @@ class ChildTrayApp:
         self.root.mainloop()
 
 
+<<<<<<< HEAD
 if __name__ == "__main__":
     app = ChildTrayApp()
     app.run()
+=======
+def acquire_single_instance() -> bool:
+    """Moi phien Windows chi mot tray (khoa Run va agent co the cung mo)."""
+    if os.name != "nt":
+        return True
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    global _INSTANCE_MUTEX
+    _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\OGK_Tray_UI")
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def log_crash() -> None:
+    """pythonw khong co console: ghi loi ra %LOCALAPPDATA%\\OGK\\tray.log."""
+    try:
+        log_dir = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "OGK"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / "tray.log", "a", encoding="utf-8") as f:
+            f.write(f"--- {time.ctime()} ---\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        if acquire_single_instance():
+            ChildTrayApp().run()
+    except Exception:
+        log_crash()
+        raise
+>>>>>>> them-enroll-code-and-fix-agent

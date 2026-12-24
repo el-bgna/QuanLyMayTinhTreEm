@@ -23,6 +23,11 @@ import uuid
 
 from app_blocker import AppBlocker
 from dns_proxy import LocalDNSProxy
+<<<<<<< HEAD
+=======
+from categorizer import DomainCategorizer
+from tray_launcher import start_tray_watchdog
+>>>>>>> them-enroll-code-and-fix-agent
 
 try:
     import websocket
@@ -47,7 +52,12 @@ WARN_THRESHOLDS_SEC = (600, 300, 60)
 GRACE_PERIOD_SEC = 60.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
+<<<<<<< HEAD
 POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
+=======
+SERVICE_MODE = False  # agent_service.py đặt thành True
+TRAY_STALE_SEC = 10
+>>>>>>> them-enroll-code-and-fix-agent
 STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
 
 _DNS_RESTORE_LOCK = threading.Lock()
@@ -84,6 +94,47 @@ def get_idle_seconds() -> float:
         return 0.0
 
 
+<<<<<<< HEAD
+=======
+def console_session_id() -> int:
+    return ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
+
+
+def console_has_user() -> bool:
+    """True nếu phiên đang hiển thị có người đăng nhập (dùng khi chạy dạng service)."""
+    buf, size = ctypes.c_void_p(), ctypes.c_ulong()
+    wts = ctypes.windll.wtsapi32
+    if not wts.WTSQuerySessionInformationW(None, console_session_id(), 5, ctypes.byref(buf), ctypes.byref(size)):
+        return True
+    try:
+        return bool(ctypes.wstring_at(buf))
+    finally:
+        wts.WTSFreeMemory(buf)
+
+
+def service_idle_seconds(state_ref: dict) -> float:
+    """Service không đọc được chuột/phím, nên dùng số do tray gửi về."""
+    if not console_has_user():
+        return float("inf")
+    report = state_ref.get("tray_idle")
+    if report:
+        idle, session_id, at = report
+        if session_id == console_session_id() and time.monotonic() - at <= TRAY_STALE_SEC:
+            return idle
+    return 0.0  # tray bị tắt thì vẫn tính giờ
+
+
+def lock_screen() -> None:
+    try:
+        if SERVICE_MODE:
+            ctypes.windll.wtsapi32.WTSDisconnectSession(None, console_session_id(), False)
+        else:
+            subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
+    except Exception as exc:
+        safe_log(f"[agent] Khong khoa duoc man hinh: {exc}")
+
+
+>>>>>>> them-enroll-code-and-fix-agent
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -301,6 +352,7 @@ def _normalize_domain(raw: str) -> str:
     return d
 
 
+<<<<<<< HEAD
 def compute_policy_signature(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
     clean_domains = sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)})
     raw = f"{device_id}:{int(version)}:{int(daily_limit)}:{','.join(clean_domains)}".encode("utf-8")
@@ -308,10 +360,20 @@ def compute_policy_signature(device_id: str, version: int, daily_limit: int, blo
 
 
 def verify_and_accept_policy(policy: dict, device_id: str, current_version: int, enqueue_event_fn) -> tuple[bool, str]:
+=======
+def compute_policy_signature(policy: dict, token: str) -> str:
+    body = {k: v for k, v in policy.items() if k != "signature"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+def verify_and_accept_policy(policy: dict, device_id: str, current_version: int, enqueue_event_fn, token: str) -> tuple[bool, str]:
+>>>>>>> them-enroll-code-and-fix-agent
     ver = int(policy.get("policy_version", current_version))
     if ver < int(current_version):
         enqueue_event_fn("policy_rollback_rejected", device_id, detail={"received_version": ver, "current_version": current_version})
         return False, "rollback_rejected"
+<<<<<<< HEAD
     limit_min = int(policy.get("daily_limit_minutes", 120))
     domains = list(policy.get("blocked_domains") or [])
     sig = str(policy.get("signature") or "").strip().lower()
@@ -319,6 +381,11 @@ def verify_and_accept_policy(policy: dict, device_id: str, current_version: int,
     if not sig or (sig.startswith("dev_sig_") and not STRICT_HMAC):
         return True, "dev_fallback"
     if not hmac.compare_digest(expected, sig):
+=======
+    sig = str(policy.get("signature") or "").strip().lower()
+    expected = compute_policy_signature(policy, token)
+    if policy.get("device_id") != device_id or not hmac.compare_digest(expected.encode(), sig.encode()):
+>>>>>>> them-enroll-code-and-fix-agent
         enqueue_event_fn("policy_tamper_rejected", device_id, detail={"received_version": ver, "signature_prefix": sig[:10]})
         return False, "invalid_hmac"
     return True, "verified"
@@ -545,12 +612,21 @@ class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
+<<<<<<< HEAD
 def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str) -> ThreadingLocalHTTPServer:
+=======
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
+>>>>>>> them-enroll-code-and-fix-agent
     class LocalHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
 
         def _send_cors_headers(self) -> None:
+<<<<<<< HEAD
+=======
+            if self.path.split("?", 1)[0] == "/extension-config":
+                return  # chứa token thiết bị: không cho trang web khác đọc
+>>>>>>> them-enroll-code-and-fix-agent
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -627,6 +703,11 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             + [{"type": "domain", "name": k, "reason": v} for k, v in domain_reasons.items()]
                         )
                         payload = {
+<<<<<<< HEAD
+=======
+                            # Khong tra device_id cho trang web khac (request cross-origin co header Origin)
+                            "device_id": "" if self.headers.get("Origin") else str(cfg.get("device_id") or device_id),
+>>>>>>> them-enroll-code-and-fix-agent
                             "child_name": remote.get("child_name") or cfg.get("child_name") or "Bé",
                             "hostname": remote.get("hostname") or (socket.gethostname() or "win11-client"),
                             "remaining_seconds": rem_sec,
@@ -660,6 +741,21 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
 
         def do_POST(self):
             try:
+<<<<<<< HEAD
+=======
+                if self.path == "/user-activity":
+                    if self.headers.get("Origin"):  # chỉ nhận từ tray, không nhận từ trang web
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    length = int(self.headers.get("Content-Length", 0))
+                    data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    with cfg_lock:
+                        state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+>>>>>>> them-enroll-code-and-fix-agent
                 if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -694,9 +790,15 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
     return server
 
 
+<<<<<<< HEAD
 def main() -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", "http://192.168.1.146:8000"))
+=======
+def main(argv: list[str] | None = None, stop_event: threading.Event | None = None) -> None:
+    parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
+    parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
+>>>>>>> them-enroll-code-and-fix-agent
     parser.add_argument("--enroll-code", default="")
     parser.add_argument("--interval", type=int, default=3)
     parser.add_argument("--request-time", type=int, default=0)
@@ -704,13 +806,22 @@ def main() -> None:
     parser.add_argument("--no-popup", action="store_true")
     parser.add_argument("--capture-dns", action="store_true")
     parser.add_argument("--no-capture-dns", action="store_true")
+<<<<<<< HEAD
     args = parser.parse_args()
+=======
+    parser.add_argument("--enroll-only", action="store_true")
+    args = parser.parse_args(argv)
+>>>>>>> them-enroll-code-and-fix-agent
 
     cleanup_stale_dns_backups()
     atexit.register(restore_system_dns)
 
     cfg = load_config()
+<<<<<<< HEAD
     server_url = args.server.rstrip("/")
+=======
+    server_url = (args.server or cfg.get("server_url") or "http://127.0.0.1:8000").rstrip("/")
+>>>>>>> them-enroll-code-and-fix-agent
 
     if args.enroll_code or not cfg.get("device_token"):
         code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
@@ -737,6 +848,13 @@ def main() -> None:
         }
         save_config(cfg)
 
+<<<<<<< HEAD
+=======
+    if args.enroll_only:
+        print("Ghep doi thanh cong.")
+        return
+
+>>>>>>> them-enroll-code-and-fix-agent
     cfg["server_url"] = server_url
     cfg.setdefault("domain_reasons", {})
     cfg.setdefault("app_reasons", {})
@@ -748,8 +866,14 @@ def main() -> None:
     cfg.setdefault("last_bonus_epoch", 0)
 
     current_day = today_str()
+<<<<<<< HEAD
     cfg["usage_date"] = current_day
     cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, cfg.get("used_seconds", 0)))
+=======
+    fallback_used = cfg.get("used_seconds", 0) if cfg.get("usage_date") == current_day else 0
+    cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, fallback_used))
+    cfg["usage_date"] = current_day
+>>>>>>> them-enroll-code-and-fix-agent
     device_id = cfg["device_id"]
     token = cfg["device_token"]
 
@@ -785,7 +909,12 @@ def main() -> None:
     def on_dns_event(ev_type: str, domain: str) -> None:
         if domain.strip().lower().rstrip(".") != "example.com":
             with cfg_lock:
+<<<<<<< HEAD
                 enqueue_event(ev_type, domain, duration_sec=0)
+=======
+                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
+                enqueue_event(ev_type, domain, detail=detail)
+>>>>>>> them-enroll-code-and-fix-agent
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
     dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
@@ -815,6 +944,19 @@ def main() -> None:
         cfg.pop("last_bonus_until", None)
         cfg["last_bonus_epoch"] = 0
 
+<<<<<<< HEAD
+=======
+    def _grant_minutes(payload: dict, day_key: str) -> None:
+        # Server đã cộng phút vào hạn mức; ở đây chỉ bỏ phần dùng lố để bé được đúng số phút đó
+        mins = max(1, min(int(payload.get("minutes", 15) or 15), 120))
+        used = int(cfg.get("used_seconds", 0))
+        new_limit = payload.get("daily_limit_minutes")
+        if new_limit is not None:
+            used = min(used, max(0, int(new_limit) - mins) * 60)
+        cfg["used_seconds"] = used
+        cfg.setdefault("usage_by_date", {})[day_key] = used
+
+>>>>>>> them-enroll-code-and-fix-agent
     def handle_ws_cmd(action: str, payload: dict) -> None:
         snapshot = None
         day_key = today_str()
@@ -829,14 +971,22 @@ def main() -> None:
                 state_ref["force_locked"] = True
                 threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
                 if os.name == "nt":
+<<<<<<< HEAD
                     threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
+=======
+                    threading.Thread(target=lock_screen, daemon=True).start()
+>>>>>>> them-enroll-code-and-fix-agent
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
                 state_ref["force_sync"] = True
                 state_ref["reset_warnings"] = True
+<<<<<<< HEAD
                 cfg["used_seconds"] = 0
                 cfg.setdefault("usage_by_date", {})[day_key] = 0
+=======
+                _grant_minutes(payload, day_key)
+>>>>>>> them-enroll-code-and-fix-agent
                 enqueue_event("override_granted", "parent_unlock_now", 0, {"action": "unlock_now"})
                 snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
             elif action == "add_15m":
@@ -845,10 +995,14 @@ def main() -> None:
                 state_ref["force_locked"] = False
                 state_ref["force_sync"] = True
                 state_ref["reset_warnings"] = True
+<<<<<<< HEAD
                 cur_used = int(cfg.get("used_seconds", 0))
                 new_used = max(0, cur_used - mins * 60)
                 cfg["used_seconds"] = new_used
                 cfg.setdefault("usage_by_date", {})[day_key] = new_used
+=======
+                _grant_minutes(payload, day_key)
+>>>>>>> them-enroll-code-and-fix-agent
                 enqueue_event("override_granted", "parent_add_15m", mins * 60, {"minutes": mins})
                 snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
         if snapshot is not None:
@@ -885,6 +1039,25 @@ def main() -> None:
 
     local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
 
+<<<<<<< HEAD
+=======
+    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
+
+    def wipe_local_data(nonce: str) -> None:
+        with cfg_lock:
+            if cfg.get("last_wipe_nonce") != nonce:
+                today = today_str()
+                cfg["offline_queue"] = []
+                cfg["usage_by_date"] = {today: int(cfg.get("used_seconds", 0))}  # giữ giờ đã dùng hôm nay
+                cfg["learned_app_map"] = {}
+                cfg["learned_app_hashes"] = []
+                cfg["notified_request_ids"] = []
+                cfg["last_wipe_nonce"] = nonce
+                state_ref["remote_summary"] = {}
+                flush_config_locked()
+        api_request(f"{server_url}/devices/{device_id}/wipe-ack", method="POST", payload={"wipe_nonce": nonce}, token=token, timeout=2.5)
+
+>>>>>>> them-enroll-code-and-fix-agent
     def heartbeat_worker() -> None:
         first_sync_done = False
         while not stop_workers.is_set():
@@ -914,12 +1087,21 @@ def main() -> None:
                 )
                 online = True
                 if isinstance(hb, dict):
+<<<<<<< HEAD
+=======
+                    if hb.get("wipe_requested") and hb.get("wipe_nonce"):
+                        wipe_local_data(str(hb["wipe_nonce"]))
+>>>>>>> them-enroll-code-and-fix-agent
                     if "force_locked" in hb:
                         hb_force_locked = bool(hb.get("force_locked"))
                     hb_latest_ver = int(hb.get("latest_policy_version", current_ver))
                     need_sync = bool(hb.get("need_sync"))
                     if need_sync or hb_latest_ver != current_ver or not first_sync_done or force_sync_now:
+<<<<<<< HEAD
                         pol_resp = api_request(f"{server_url}/policy/{device_id}", method="GET", timeout=2.5)
+=======
+                        pol_resp = api_request(f"{server_url}/policy/{device_id}", method="GET", token=token, timeout=2.5)
+>>>>>>> them-enroll-code-and-fix-agent
                         if isinstance(pol_resp, dict):
                             fetched_policy = pol_resp
                 safe_log(f"[agent] Heartbeat OK | v={current_ver}->{hb_latest_ver} | used={used_now // 60}m")
@@ -946,7 +1128,11 @@ def main() -> None:
                     state_ref["last_summary_mono"] = time.monotonic()
                     state_ref["remote_summary"] = remote_summary
                 if isinstance(fetched_policy, dict):
+<<<<<<< HEAD
                     ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event)
+=======
+                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, token)
+>>>>>>> them-enroll-code-and-fix-agent
                     if ok_pol:
                         cfg["policy"] = fetched_policy
                         cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))
@@ -991,18 +1177,35 @@ def main() -> None:
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
 
     try:
+<<<<<<< HEAD
         while True:
             now_mono = time.monotonic()
             elapsed = max(0, int(now_mono - last_tick))
             last_tick = now_mono
 
             idle_sec = get_idle_seconds()
+=======
+        while not (stop_event and stop_event.is_set()):
+            now_mono = time.monotonic()
+            elapsed = max(0, int(now_mono - last_tick))
+            if elapsed > 60:  # máy vừa ngủ/treo: không tính khoảng này
+                elapsed, last_tick = 0, now_mono
+            else:
+                last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
+
+            idle_sec = service_idle_seconds(state_ref) if SERVICE_MODE else get_idle_seconds()
+>>>>>>> them-enroll-code-and-fix-agent
             is_idle = idle_sec > IDLE_LIMIT_SEC
 
             with cfg_lock:
                 today_key = today_str()
                 if today_key != warned_day:
                     warned_day = today_key
+<<<<<<< HEAD
+=======
+                    cfg["usage_date"] = today_key
+                    cfg["used_seconds"] = int(cfg["usage_by_date"].get(today_key, 0))
+>>>>>>> them-enroll-code-and-fix-agent
                     warned_marks.clear()
                     grace_started_mono = None
                 if state_ref.get("reset_warnings"):
@@ -1072,14 +1275,22 @@ def main() -> None:
             if warn_to_show is not None:
                 mark, title, msg = warn_to_show
                 with cfg_lock:
+<<<<<<< HEAD
                     state_ref.setdefault("pending_notifications", []).append({"id": f"warn-{mark}", "title": title, "message": msg})
+=======
+                    state_ref.setdefault("pending_notifications", []).append({"id": f"warn-{mark}-{int(time.time())}", "title": title, "message": msg})
+>>>>>>> them-enroll-code-and-fix-agent
                 if not args.no_popup:
                     show_transparent_block_popup(title, msg, key=f"warn-{mark}")
 
             if do_lock_apps:
                 enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
             if do_lock_ws:
+<<<<<<< HEAD
                 threading.Thread(target=lambda: subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4), daemon=True).start()
+=======
+                threading.Thread(target=lock_screen, daemon=True).start()
+>>>>>>> them-enroll-code-and-fix-agent
 
             if blocker_results:
                 new_events = [
@@ -1096,7 +1307,14 @@ def main() -> None:
                     cfg.setdefault("offline_queue", []).extend(new_events)
                     flush_config_locked()
 
+<<<<<<< HEAD
             time.sleep(max(2, args.interval))
+=======
+            if stop_event:
+                stop_event.wait(max(2, args.interval))
+            else:
+                time.sleep(max(2, args.interval))
+>>>>>>> them-enroll-code-and-fix-agent
     except KeyboardInterrupt:
         safe_log("\n[agent] Da dung theo yeu cau (Ctrl+C).")
     finally:

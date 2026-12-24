@@ -5,6 +5,65 @@
 {% block content %}
 <h2>Bảng điều khiển phụ huynh — Bé {{ child.name }} (Policy v{{ child.policy_version }})</h2>
 
+<<<<<<< HEAD
+=======
+<div class="card">
+  <h3>Ghép đôi thiết bị</h3>
+  {% if link_error %}<p class="error-text">{{ link_error }}</p>{% endif %}
+  {% if link_sent %}<p class="hint-text">Đã gửi yêu cầu, chờ phụ huynh chính đồng ý.</p>{% endif %}
+  {% for w in links.waiting %}<p class="hint-text">Yêu cầu liên kết #{{ w.id }} đang chờ duyệt.</p>{% endfor %}
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <button type="button" id="pair_new_btn" class="primary">Ghép đôi thiết bị mới</button>
+    <button type="button" onclick="document.getElementById('link_form').hidden = false;">Ghép đôi thiết bị cũ bằng ID</button>
+  </div>
+  <p id="enroll_result" style="margin:10px 0 0;font-weight:700;"></p>
+  <form method="post" action="/device-links" id="link_form" {% if not link_error %}hidden{% endif %} style="margin-top:10px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="text" name="device_id" placeholder="ID thiết bị (dev_...)" required style="max-width:320px;" />
+    <button type="submit">Gửi yêu cầu</button>
+  </form>
+
+  {% if devices %}
+  <p class="hint-text" style="margin-bottom:4px;">Thiết bị đang quản lý (bấm để chuyển, đưa ID cho phụ huynh còn lại):</p>
+  {% for d in devices %}
+  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}</div>
+  {% endfor %}
+  {% endif %}
+
+  {% for m in links.managed %}
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
+    <span><strong>{{ m.email }}</strong> — bé {{ m.child_name }} ({{ "đang chờ bạn duyệt" if m.status == "pending" else "đã liên kết" }})</span>
+    {% for value, label in ([("approved", "Đồng ý"), ("rejected", "Từ chối")] if m.status == "pending" else [("revoked", "Gỡ quyền")]) %}
+    <form method="post" action="/device-links/{{ m.id }}/decide" style="margin:0;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="decision" value="{{ value }}" />
+      <button type="submit">{{ label }}</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</div>
+<script>
+  (function () {
+    var btn = document.getElementById('pair_new_btn');
+    var out = document.getElementById('enroll_result');
+    btn.addEventListener('click', function () {
+      out.textContent = 'Đang tạo mã...';
+      fetch('/api/enroll-code', { method: 'POST' })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          out.textContent = d.enroll_code
+            ? 'Enroll code: ' + d.enroll_code + ' (bé ' + d.child_name + ', hết hạn sau 10 phút)'
+            : (d.error || 'Không tạo được mã.');
+        })
+        .catch(function () { out.textContent = 'Không tạo được mã.'; });
+    });
+    {% if auto_pair %}btn.click(); history.replaceState(null, '', '/dashboard');{% endif %}
+  })();
+</script>
+
+>>>>>>> them-enroll-code-and-fix-agent
 <div class="grid">
   <div class="card">
     <div class="stat-label">Thời gian đã dùng</div>
@@ -54,10 +113,29 @@
   </div>
 </div>
 
+<<<<<<< HEAD
+=======
+<div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+  <div>
+    <strong>Chặn theo phân loại tên miền (trẻ 6–11 tuổi): {{ "ĐANG BẬT" if child.category_block_enabled else "ĐANG TẮT" }}</strong>
+    <div class="hint-text">Bật: chặn Mạng xã hội, Trò chơi, Không phù hợp. Tắt: vẫn chặn Không phù hợp và danh sách chặn thủ công.</div>
+  </div>
+  <form method="post" action="/category-block" style="margin:0;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="enabled" value="{{ 0 if child.category_block_enabled else 1 }}">
+    <button type="submit" class="{{ '' if child.category_block_enabled else 'primary' }}">{{ "Tắt chặn" if child.category_block_enabled else "Bật chặn" }}</button>
+  </form>
+</div>
+
+>>>>>>> them-enroll-code-and-fix-agent
 <div class="card">
   <h3>Cấu hình hạn mức & danh sách chặn</h3>
   <form method="post" action="/children/{{ child.id }}/policy" id="policy-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+<<<<<<< HEAD
+=======
+    <input type="hidden" name="device_id" value="{{ child.device_id or '' }}" />
+>>>>>>> them-enroll-code-and-fix-agent
     <input type="hidden" name="blocked_domains" id="blocked_domains_hidden" value="{{ child.blocked_domains }}" />
     <input type="hidden" name="blocked_apps" id="blocked_apps_hidden" value="{{ child.blocked_apps }}" />
     <input type="hidden" name="domain_reasons_json" id="domain_reasons_json" value="{}" />
@@ -80,11 +158,20 @@
         Chặn tên miền hoặc ứng dụng (bắt buộc nhập Tên và Lí do)
       </label>
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+<<<<<<< HEAD
         <input id="block_name_input" type="text" placeholder="Tên (vd: youtube.com hoặc notepad.exe)" style="flex:1 1 220px;" />
+=======
+        <input id="block_name_input" type="text" placeholder="Tên (vd: youtube.com hoặc notepad.exe)" autocomplete="off" style="flex:1 1 220px;" />
+>>>>>>> them-enroll-code-and-fix-agent
         <input id="block_reason_input" type="text" placeholder="Lí do chặn (bắt buộc)" style="flex:2 1 260px;" />
         <button type="button" id="confirm_block_btn" class="primary">Xác nhận</button>
       </div>
 
+<<<<<<< HEAD
+=======
+      <p id="block_save_status" class="hint-text" role="status">Bấm "Xác nhận" hoặc "Xóa" là lưu ngay.</p>
+
+>>>>>>> them-enroll-code-and-fix-agent
       <h4>Danh sách</h4>
       <div class="table-wrap">
         <table id="block_reason_table">
@@ -158,19 +245,34 @@
   </div>
   <div class="card">
     <h3>Top 10 tên miền</h3>
+<<<<<<< HEAD
     <div class="table-wrap">
       <table>
         <thead><tr><th>#</th><th>Tên miền</th><th>Truy vấn</th><th>Chặn</th></tr></thead>
+=======
+    <p class="hint-text" id="category-summary">{% for c in (stats.category_summary or []) %}{{ c.label }}: {{ c.query_count }} lượt{% if not loop.last %} · {% endif %}{% endfor %}</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>Tên miền</th><th>Phân loại</th><th>Truy vấn</th><th>Chặn</th></tr></thead>
+>>>>>>> them-enroll-code-and-fix-agent
         <tbody id="top-domains-tbody">
           {% for d in stats.top_domains %}
           <tr>
             <td>{{ loop.index }}</td>
             <td>{{ d.domain }}</td>
+<<<<<<< HEAD
+=======
+            <td>{{ d.category_label }}</td>
+>>>>>>> them-enroll-code-and-fix-agent
             <td>{{ d.query_count }}</td>
             <td>{{ d.blocked_count }}</td>
           </tr>
           {% else %}
+<<<<<<< HEAD
           <tr><td colspan="4" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>
+=======
+          <tr><td colspan="5" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>
+>>>>>>> them-enroll-code-and-fix-agent
           {% endfor %}
         </tbody>
       </table>
@@ -239,6 +341,10 @@
   </div>
 </div>
 
+<<<<<<< HEAD
+=======
+{% if child.is_owner %}
+>>>>>>> them-enroll-code-and-fix-agent
 <div class="card">
   <h3>Quyền riêng tư & Xóa dữ liệu</h3>
   <p class="hint-text">Chỉ lưu siêu dữ liệu cần thiết; không lưu URL đầy đủ, nội dung tin nhắn hay ảnh chụp màn hình.</p>
@@ -248,6 +354,10 @@
     <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
   </form>
 </div>
+<<<<<<< HEAD
+=======
+{% endif %}
+>>>>>>> them-enroll-code-and-fix-agent
 
 <div class="card">
   <h3>Nhật ký thay đổi luật (Audit Log)</h3>
@@ -432,36 +542,111 @@
       syncHiddenFields();
     }
 
+<<<<<<< HEAD
     if (confirmBtn) {
       confirmBtn.addEventListener("click", () => {
+=======
+    const statusEl = document.getElementById("block_save_status");
+    let saveQueue = Promise.resolve();
+
+    function setStatus(text, color) {
+      statusEl.textContent = text;
+      statusEl.style.color = color;
+    }
+
+    // Lưu lên Server; các lần bấm liên tiếp được gửi lần lượt để không ghi đè nhau
+    function saveBlockList() {
+      syncHiddenFields();
+      const body = JSON.stringify({
+        csrf_token: policyForm.elements["csrf_token"].value,
+        device_id: policyForm.elements["device_id"].value,
+        blocked_domains: entries.filter((e) => e.kind === "domain").map((e) => e.name),
+        blocked_apps: entries.filter((e) => e.kind === "app").map((e) => e.name),
+        domain_reasons: JSON.parse(domReasonsHidden.value),
+        app_reasons: JSON.parse(appReasonsHidden.value),
+      });
+      setStatus("Đang lưu...", "#64748b");
+      saveQueue = saveQueue.then(async () => {
+        try {
+          const res = await fetch("/api/block-list", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "mã lỗi " + res.status);
+          setStatus("Đã lưu (Policy v" + data.policy_version + "). Máy của bé sẽ nhận sau vài giây.", "#16a34a");
+        } catch (err) {
+          setStatus("CHƯA LƯU ĐƯỢC: " + err.message, "#dc2626");
+        }
+      });
+    }
+
+    function addEntry(autoSave = true) {
+>>>>>>> them-enroll-code-and-fix-agent
         const raw = (nameInput.value || "").trim().toLowerCase();
         const reason = (reasonInput.value || "").trim();
         if (!raw || !reason) {
           alert("Vui lòng nhập đầy đủ Tên và Lí do chặn.");
+<<<<<<< HEAD
           return;
         }
         const kind = raw.endsWith(".exe") ? "app" : "domain";
         const name = kind === "app" ? normApp(raw) : normDomain(raw);
         if (!name) return;
+=======
+          return false;
+        }
+        let kind = raw.endsWith(".exe") ? "app" : "domain";
+        let name = kind === "app" ? normApp(raw.split(/[\\/]/).pop()) : normDomain(raw).split(":")[0];
+        if (!name) return false;
+        if (kind === "domain" && !name.includes(".")) {
+          // "youtube", "notepad": không có đuôi tên miền nên phải hỏi lại
+          if (!confirm('"' + name + '" không phải tên miền đầy đủ. Chặn ỨNG DỤNG "' + name + '.exe"?\n(Muốn chặn web, chọn Hủy rồi nhập dạng ' + name + '.com)')) return false;
+          kind = "app";
+          name += ".exe";
+        }
+>>>>>>> them-enroll-code-and-fix-agent
         entries = entries.filter((e) => !(e.kind === kind && e.name === name));
         entries.push({ kind, name, reason });
         nameInput.value = "";
         reasonInput.value = "";
         renderTable();
+<<<<<<< HEAD
       });
     }
 
+=======
+        if (autoSave) saveBlockList();
+        return true;
+    }
+
+    if (confirmBtn) confirmBtn.addEventListener("click", () => addEntry());
+    // Enter trong 2 ô này = thêm vào danh sách, không submit form khi mục chưa được thêm
+    [nameInput, reasonInput].forEach((el) => el && el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); addEntry(); }
+    }));
+
+>>>>>>> them-enroll-code-and-fix-agent
     if (tbody) {
       tbody.addEventListener("click", (ev) => {
         const btn = ev.target.closest(".rm-block-btn");
         if (!btn) return;
         entries.splice(Number(btn.dataset.idx), 1);
         renderTable();
+<<<<<<< HEAD
+=======
+        saveBlockList();
+>>>>>>> them-enroll-code-and-fix-agent
       });
     }
 
     if (policyForm) {
       policyForm.addEventListener("submit", (ev) => {
+<<<<<<< HEAD
+=======
+        // Đã gõ nhưng chưa bấm "Xác nhận": tự thêm, tránh lưu mất mục chặn
+        if ((nameInput.value.trim() || reasonInput.value.trim()) && !addEntry(false)) {
+          ev.preventDefault();
+          return;
+        }
+>>>>>>> them-enroll-code-and-fix-agent
         syncHiddenFields();
         const missing = entries.filter((e) => !String(e.reason || "").trim());
         if (missing.length) {
@@ -640,7 +825,12 @@
     var domBody = document.getElementById("top-domains-tbody");
     if (domBody) {
       var doms = stats.top_domains || [];
+<<<<<<< HEAD
       domBody.innerHTML = doms.length ? doms.map(function (d, i) { return "<tr><td>" + (i + 1) + "</td><td>" + (d.domain || "") + "</td><td>" + (d.query_count || 0) + "</td><td>" + (d.blocked_count || 0) + "</td></tr>"; }).join("") : '<tr><td colspan="4" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>';
+=======
+      domBody.innerHTML = doms.length ? doms.map(function (d, i) { return "<tr><td>" + (i + 1) + "</td><td>" + (d.domain || "") + "</td><td>" + (d.category_label || "") + "</td><td>" + (d.query_count || 0) + "</td><td>" + (d.blocked_count || 0) + "</td></tr>"; }).join("") : '<tr><td colspan="5" class="hint-text">Chưa có dữ liệu tên miền.</td></tr>';
+      document.getElementById("category-summary").textContent = (stats.category_summary || []).map(function (c) { return c.label + ": " + c.query_count + " lượt"; }).join(" · ");
+>>>>>>> them-enroll-code-and-fix-agent
     }
   }
   paintTop(INIT_STATS);
