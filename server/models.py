@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from server.database import Base
 
@@ -30,6 +30,19 @@ class Child(Base):
 
     parent = relationship("Parent", back_populates="children")
     devices = relationship("Device", back_populates="child")
+
+
+class ChildGuardian(Base):
+    """Phụ huynh được liên kết thêm. Phụ huynh chính vẫn là Child.parent_id."""
+
+    __tablename__ = "child_guardians"
+    __table_args__ = (UniqueConstraint("child_id", "parent_id"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    child_id = Column(Integer, ForeignKey("children.id"), nullable=False)
+    parent_id = Column(Integer, ForeignKey("parents.id"), nullable=False)
+    status = Column(String(20), default="pending", nullable=False)  # pending | approved
+    created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
 class EnrollCode(Base):

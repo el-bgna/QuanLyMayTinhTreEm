@@ -152,6 +152,41 @@ def server_headers(request: Request | None = None, actor: str = "dashboard") -> 
     return headers
 
 
+def fetch_children(client: httpx.Client, user_email: str) -> list[dict[str, Any]]:
+    response = client.get("/children", params={"parent_email": user_email})
+    return response.json() if response.status_code == 200 else []
+
+
+def user_owns_device(user_email: str, device_id: str) -> bool:
+    """Chỉ cho thao tác trên thiết bị của con mình hoặc con đã được chia sẻ."""
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r = client.get("/devices", params={"parent_email": user_email})
+            return r.status_code == 200 and any(d.get("device_id") == device_id for d in r.json())
+    except httpx.HTTPError:
+        return False
+
+
+def request_device_link(request: Request, email: str, device_id: str, password_hash: str) -> str | None:
+    """Gửi yêu cầu liên kết bằng ID thiết bị. Trả về thông báo lỗi, hoặc None nếu thành công."""
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r = client.post(
+                "/device-links",
+                headers=server_headers(request, email),
+                json={"parent_email": email, "device_id": device_id, "password_hash": password_hash},
+            )
+    except httpx.HTTPError:
+        return "Không kết nối được Server, vui lòng thử lại."
+    if r.status_code in (200, 201):
+        return None
+    if r.status_code == 404:
+        return "Không tìm thấy thiết bị với ID này."
+    if r.status_code == 409:
+        return "Tài khoản của bạn đã quản lý thiết bị này."
+    return "Không gửi được yêu cầu liên kết."
+
+
 def build_logs_view(client: httpx.Client, child_id: int | None) -> list[dict[str, Any]]:
     if child_id is None:
         return []
@@ -279,7 +314,18 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     policy_data: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
+    children: list[dict[str, Any]] = []
+    links: dict[str, list] = {"managed": [], "waiting": []}
+
     with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+        try:
+            children = fetch_children(client, user_email)
+            r_links = client.get("/device-links", params={"parent_email": user_email}, headers=server_headers())
+            if r_links.status_code == 200:
+                links = r_links.json()
+        except httpx.HTTPError:
+            children = []
+
         try:
             r_dev = client.get("/devices", params={"parent_email": user_email})
             if r_dev.status_code == 200:
@@ -306,7 +352,10 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
 
         if requested_device_id and requested_device_id in device_ids:
             active_device_id = requested_device_id
-        elif selected_id in device_ids and selected_is_online:
+        elif selected_id in device_ids and (
+            selected_is_online or selected_dev_obj.get("child_id") != devices[0].get("child_id")
+        ):
+            # Không tự nhảy sang máy của một bé khác khi máy đang chọn bị offline
             active_device_id = selected_id
         else:
             active_device_id = device_ids[0] if device_ids else None
@@ -345,7 +394,8 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             except httpx.HTTPError:
                 policy_data = None
 
-        log_child = next((d.get("child_id") for d in devices if d.get("device_id") == active_device_id), user_info.get("child_id"))
+        own_child_id = children[0]["child_id"] if children else None
+        log_child = next((d.get("child_id") for d in devices if d.get("device_id") == active_device_id), own_child_id)
         try:
             logs_view = build_logs_view(client, log_child)
         except httpx.HTTPError:
@@ -490,10 +540,13 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
             }
         )
 
-    child_label = user_info.get("child_name") or "Hồ sơ của bé"
-    default_child_id = int(user_info.get("child_id") or 1)
+    # 0 = chưa có hồ sơ nào; tuyệt đối không mặc định sang hồ sơ số 1 của người khác
+    current_child_id = int(active_device["child_id"] if active_device else (log_child or 0))
+    current_child = next((c for c in children if c.get("child_id") == current_child_id), {})
+    child_label = current_child.get("name") or user_info.get("child_name") or "Hồ sơ của bé"
     child = {
-        "id": active_device.get("child_id", default_child_id) if active_device else default_child_id,
+        "id": current_child_id,
+        "is_owner": bool(current_child.get("is_owner")),
         "device_id": active_device_id,
         "name": (
             f"{child_label} — {active_device['hostname']}"
@@ -515,6 +568,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     return {
         "child": child,
         "devices": devices,
+        "links": links,
         "total_minutes": total_sec // 60,
         "used_seconds": total_sec,
         "remaining_seconds": remaining_seconds,
@@ -553,7 +607,9 @@ def signup(
     email: str = Form(...),
     password: str = Form(...),
     confirm_password: str = Form(...),
-    child_name: str = Form(...),
+    child_name: str = Form(""),
+    pair_mode: str = Form("new"),
+    device_id: str = Form(""),
 ):
     clean_email = email.strip().lower()
     if clean_email in USERS:
@@ -582,7 +638,17 @@ def signup(
         )
 
     clean_child_name = child_name.strip()
-    if not clean_child_name:
+    link_existing = pair_mode == "existing"
+    clean_device_id = device_id.strip().lower()
+    if link_existing and not clean_device_id:
+        return render_page(
+            request,
+            "signup.html",
+            {"user": None, "error": "Vui lòng nhập ID thiết bị."},
+            status_code=400,
+        )
+
+    if not link_existing and not clean_child_name:
         return render_page(
             request,
             "signup.html",
@@ -594,21 +660,27 @@ def signup(
     password_hash = hash_password(password)
 
     created_child_id: int | None = None
-    try:
-        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
-            r_reg = client.post(
-                "/auth/register-parent",
-                headers=server_headers(request, clean_email),
-                json={
-                    "email": clean_email,
-                    "password_hash": password_hash,
-                    "child_name": clean_child_name,
-                },
-            )
-            if r_reg.status_code in (200, 201):
-                created_child_id = r_reg.json().get("child_id")
-    except httpx.HTTPError:
-        created_child_id = None
+    if link_existing:
+        link_error = request_device_link(request, clean_email, clean_device_id, password_hash)
+        if link_error:
+            return render_page(request, "signup.html", {"user": None, "error": link_error}, status_code=400)
+        clean_child_name = ""
+    else:
+        try:
+            with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+                r_reg = client.post(
+                    "/auth/register-parent",
+                    headers=server_headers(request, clean_email),
+                    json={
+                        "email": clean_email,
+                        "password_hash": password_hash,
+                        "child_name": clean_child_name,
+                    },
+                )
+                if r_reg.status_code in (200, 201):
+                    created_child_id = r_reg.json().get("child_id")
+        except httpx.HTTPError:
+            created_child_id = None
 
     USERS[clean_email] = {
         "id": next_id,
@@ -623,7 +695,7 @@ def signup(
     SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
     save_auth_store(USERS, SESSIONS)
 
-    resp = RedirectResponse("/dashboard", status_code=302)
+    resp = RedirectResponse("/dashboard" if link_existing else "/dashboard?pair=new", status_code=302)
     resp.set_cookie(
         "ogk_dash_session",
         token,
@@ -737,7 +809,13 @@ def live_feeds(request: Request):
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def parent_dashboard(request: Request, device_id: str | None = None):
+def parent_dashboard(
+    request: Request,
+    device_id: str | None = None,
+    pair: str | None = None,
+    link_error: str | None = None,
+    link_sent: int = 0,
+):
     rec = get_session_record(request)
     user = get_current_user(request)
     if not user or not rec:
@@ -746,8 +824,44 @@ def parent_dashboard(request: Request, device_id: str | None = None):
     return render_page(
         request,
         "parent_dashboard.html",
-        {"user": user, "csrf_token": rec["csrf"], **data},
+        {
+            "user": user,
+            "csrf_token": rec["csrf"],
+            "auto_pair": pair == "new",
+            "link_error": link_error,
+            "link_sent": bool(link_sent),
+            **data,
+        },
     )
+
+
+@app.post("/device-links")
+def link_existing_device(request: Request, device_id: str = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    error = request_device_link(request, user["email"], device_id.strip().lower(), user.get("password_hash", ""))
+    target = f"/dashboard?link_error={quote(error)}" if error else "/dashboard?link_sent=1"
+    return RedirectResponse(target, status_code=302)
+
+
+@app.post("/device-links/{link_id}/decide")
+def decide_link(link_id: int, request: Request, decision: str = Form(...), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            client.post(
+                f"/device-links/{link_id}/decision",
+                headers=server_headers(request, user["email"]),
+                json={"parent_email": user["email"], "decision": decision},
+            )
+    except httpx.HTTPError:
+        pass
+    return RedirectResponse("/dashboard", status_code=302)
 
 
 @app.post("/category-block")
@@ -757,7 +871,7 @@ def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     device_id = SELECTED_DEVICE.get(user["email"])
-    if device_id:
+    if device_id and user_owns_device(user["email"], device_id):
         with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
             r = client.put(
                 f"/policy/{device_id}/category-block",
@@ -787,7 +901,7 @@ def update_policy(
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     device_id = SELECTED_DEVICE.get(user["email"])
-    if device_id:
+    if device_id and user_owns_device(user["email"], device_id):
         wd = max(0, int(quota_weekday))
         we = max(0, int(quota_weekend))
         effective_limit = we if datetime.now().weekday() >= 5 else wd
@@ -832,6 +946,8 @@ def send_device_command(
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
+    if not user_owns_device(user["email"], device_id):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý thiết bị này.")
     if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
         payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
         try:
@@ -864,6 +980,14 @@ def decide_request(
     if not user:
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
+    try:
+        with httpx.Client(base_url=SERVER_URL, timeout=5.0) as client:
+            r_all = client.get("/requests")
+            target = next((x for x in r_all.json() if x.get("id") == req_id), None)
+    except httpx.HTTPError:
+        target = None
+    if not target or not user_owns_device(user["email"], target.get("device_id")):
+        raise HTTPException(status_code=403, detail="Bạn không quản lý yêu cầu này.")
     if decision in {"approved", "rejected"}:
         extra_min = 15
         if decision == "approved":
@@ -945,6 +1069,13 @@ def create_enroll_code_for_user(request: Request):
                 children = r_children.json()
                 if children:
                     preferred_id = USERS.get(user_email, {}).get("child_id")
+                    selected = SELECTED_DEVICE.get(user_email)
+                    r_dev = client.get("/devices", params={"parent_email": user_email})
+                    if selected and r_dev.status_code == 200:
+                        preferred_id = next(
+                            (d.get("child_id") for d in r_dev.json() if d.get("device_id") == selected),
+                            preferred_id,
+                        )
                     matched = next(
                         (c for c in children if preferred_id and int(c.get("child_id", -1)) == int(preferred_id)),
                         children[0],

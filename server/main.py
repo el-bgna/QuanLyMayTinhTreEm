@@ -210,6 +210,34 @@ def verify_device_token(
     return verify_device_token_str(db, device_id, token)
 
 
+def find_parent(db: Session, email: str) -> models.Parent | None:
+    return db.query(models.Parent).filter(models.Parent.email == email.strip().lower()).first()
+
+
+def create_parent(db: Session, email: str, password_hash: str) -> models.Parent:
+    base_username = email.split("@")[0][:40] or "parent"
+    candidate_username, suffix = base_username, 1
+    while db.query(models.Parent).filter(models.Parent.username == candidate_username).first():
+        suffix += 1
+        candidate_username = f"{base_username[:35]}_{suffix}"
+    parent = models.Parent(username=candidate_username, email=email, password_hash=password_hash)
+    db.add(parent)
+    db.commit()
+    db.refresh(parent)
+    return parent
+
+
+def accessible_child_ids(db: Session, parent: models.Parent) -> list[int]:
+    """Con của chính mình + con được phụ huynh chính đồng ý chia sẻ."""
+    owned = db.query(models.Child.id).filter(models.Child.parent_id == parent.id).all()
+    shared = (
+        db.query(models.ChildGuardian.child_id)
+        .filter(models.ChildGuardian.parent_id == parent.id, models.ChildGuardian.status == "approved")
+        .all()
+    )
+    return sorted({row[0] for row in owned} | {row[0] for row in shared})
+
+
 def generate_enroll_code(length: int = 8) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
@@ -499,6 +527,17 @@ class RegisterParentRequest(BaseModel):
     email: str
     password_hash: str
     child_name: str
+
+
+class DeviceLinkCreate(BaseModel):
+    parent_email: str
+    device_id: str
+    password_hash: str | None = None
+
+
+class DeviceLinkDecision(BaseModel):
+    parent_email: str
+    decision: str  # approved | rejected | revoked
 
 
 class CommandDispatchRequest(BaseModel):
@@ -1175,7 +1214,7 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
         parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
         if not parent:
             return []
-        child_ids = [c.id for c in db.query(models.Child).filter(models.Child.parent_id == parent.id).all()]
+        child_ids = accessible_child_ids(db, parent)
         if not child_ids:
             return []
         query = query.filter(models.Device.child_id.in_(child_ids))
@@ -1241,14 +1280,17 @@ def list_audit_logs(
 @app.get("/children")
 def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
     query = db.query(models.Child)
+    parent = None
     if parent_email:
-        clean_email = parent_email.strip().lower()
-        parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
+        parent = find_parent(db, parent_email)
         if not parent:
             return []
-        query = query.filter(models.Child.parent_id == parent.id)
+        query = query.filter(models.Child.id.in_(accessible_child_ids(db, parent)))
     rows = query.order_by(models.Child.id.asc()).all()
-    return [{"child_id": c.id, "parent_id": c.parent_id, "name": c.name} for c in rows]
+    return [
+        {"child_id": c.id, "parent_id": c.parent_id, "name": c.name, "is_owner": bool(parent and c.parent_id == parent.id)}
+        for c in rows
+    ]
 
 
 @app.put("/policy/{device_id}")
@@ -1426,17 +1468,7 @@ def register_parent_and_child(payload: RegisterParentRequest, request: Request, 
     clean_child_name = payload.child_name.strip()
     if not clean_email or not clean_child_name:
         raise HTTPException(status_code=400, detail="Email and child_name are required")
-    parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
-    if not parent:
-        base_username = clean_email.split("@")[0][:40] or "parent"
-        candidate_username, suffix = base_username, 1
-        while db.query(models.Parent).filter(models.Parent.username == candidate_username).first():
-            suffix += 1
-            candidate_username = f"{base_username[:35]}_{suffix}"
-        parent = models.Parent(username=candidate_username, email=clean_email, password_hash=payload.password_hash)
-        db.add(parent)
-        db.commit()
-        db.refresh(parent)
+    parent = find_parent(db, clean_email) or create_parent(db, clean_email, payload.password_hash)
     child = db.query(models.Child).filter(models.Child.parent_id == parent.id).first()
     if not child:
         child = models.Child(parent_id=parent.id, name=clean_child_name)
@@ -1447,6 +1479,81 @@ def register_parent_and_child(payload: RegisterParentRequest, request: Request, 
         audit.write_audit(db, actor_name, "register_parent", f"child:{child.id}", client_ip, "Chưa có hồ sơ", f"Hồ sơ bé {child.name}")
         db.commit()
     return {"parent_id": parent.id, "email": parent.email, "child_id": child.id, "child_name": child.name}
+
+
+@app.post("/device-links", status_code=201)
+def create_device_link(payload: DeviceLinkCreate, request: Request, db: Session = Depends(get_db)):
+    if not audit.is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    email = payload.parent_email.strip().lower()
+    device = db.query(models.Device).filter(models.Device.id == payload.device_id.strip().lower()).first()
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    parent = find_parent(db, email)
+    if not parent:
+        if not email or not payload.password_hash:
+            raise HTTPException(status_code=400, detail="Parent account required")
+        parent = create_parent(db, email, payload.password_hash)
+    if device.child_id in accessible_child_ids(db, parent):
+        raise HTTPException(status_code=409, detail="Already linked")
+    link = db.query(models.ChildGuardian).filter_by(child_id=device.child_id, parent_id=parent.id).first()
+    if not link:
+        link = models.ChildGuardian(child_id=device.child_id, parent_id=parent.id, status="pending")
+        db.add(link)
+        actor_name, client_ip = audit.resolve_identity(request)
+        audit.write_audit(db, actor_name, "link_request", f"child:{device.child_id}", client_ip, "Chưa liên kết", f"{email} chờ duyệt")
+        db.commit()
+        db.refresh(link)
+    return {"id": link.id, "status": link.status}
+
+
+@app.get("/device-links")
+def list_device_links(parent_email: str, request: Request, db: Session = Depends(get_db)):
+    if not audit.is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    result = {"managed": [], "waiting": []}
+    parent = find_parent(db, parent_email)
+    if not parent:
+        return result
+    rows = (
+        db.query(models.ChildGuardian, models.Child, models.Parent)
+        .join(models.Child, models.Child.id == models.ChildGuardian.child_id)
+        .join(models.Parent, models.Parent.id == models.ChildGuardian.parent_id)
+        .order_by(models.ChildGuardian.id.asc())
+        .all()
+    )
+    for link, child, guardian in rows:
+        if child.parent_id == parent.id:
+            result["managed"].append({"id": link.id, "email": guardian.email, "child_name": child.name, "status": link.status})
+        elif link.parent_id == parent.id and link.status == "pending":
+            # Chưa được duyệt thì không tiết lộ tên bé
+            result["waiting"].append({"id": link.id})
+    return result
+
+
+@app.post("/device-links/{link_id}/decision")
+def decide_device_link(link_id: int, payload: DeviceLinkDecision, request: Request, db: Session = Depends(get_db)):
+    if not audit.is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if payload.decision not in ("approved", "rejected", "revoked"):
+        raise HTTPException(status_code=400, detail="Invalid decision")
+    link = db.query(models.ChildGuardian).filter(models.ChildGuardian.id == link_id).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Link not found")
+    child = db.query(models.Child).filter(models.Child.id == link.child_id).first()
+    parent = find_parent(db, payload.parent_email)
+    if not parent or not child or child.parent_id != parent.id:
+        raise HTTPException(status_code=403, detail="Only the primary parent can decide")
+    guardian = db.query(models.Parent).filter(models.Parent.id == link.parent_id).first()
+    old_value = f"{guardian.email}: {link.status}"
+    if payload.decision == "approved":
+        link.status = "approved"
+    else:
+        db.delete(link)
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, f"link_{payload.decision}", f"child:{child.id}", client_ip, old_value, f"{guardian.email}: {payload.decision}")
+    db.commit()
+    return {"ok": True}
 
 
 @app.get("/stats/{device_id}")

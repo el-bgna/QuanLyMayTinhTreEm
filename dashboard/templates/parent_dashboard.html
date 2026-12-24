@@ -5,6 +5,62 @@
 {% block content %}
 <h2>Bảng điều khiển phụ huynh — Bé {{ child.name }} (Policy v{{ child.policy_version }})</h2>
 
+<div class="card">
+  <h3>Ghép đôi thiết bị</h3>
+  {% if link_error %}<p class="error-text">{{ link_error }}</p>{% endif %}
+  {% if link_sent %}<p class="hint-text">Đã gửi yêu cầu, chờ phụ huynh chính đồng ý.</p>{% endif %}
+  {% for w in links.waiting %}<p class="hint-text">Yêu cầu liên kết #{{ w.id }} đang chờ duyệt.</p>{% endfor %}
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <button type="button" id="pair_new_btn" class="primary">Ghép đôi thiết bị mới</button>
+    <button type="button" onclick="document.getElementById('link_form').hidden = false;">Ghép đôi thiết bị cũ bằng ID</button>
+  </div>
+  <p id="enroll_result" style="margin:10px 0 0;font-weight:700;"></p>
+  <form method="post" action="/device-links" id="link_form" {% if not link_error %}hidden{% endif %} style="margin-top:10px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="text" name="device_id" placeholder="ID thiết bị (dev_...)" required style="max-width:320px;" />
+    <button type="submit">Gửi yêu cầu</button>
+  </form>
+
+  {% if devices %}
+  <p class="hint-text" style="margin-bottom:4px;">Thiết bị đang quản lý (bấm để chuyển, đưa ID cho phụ huynh còn lại):</p>
+  {% for d in devices %}
+  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}</div>
+  {% endfor %}
+  {% endif %}
+
+  {% for m in links.managed %}
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
+    <span><strong>{{ m.email }}</strong> — bé {{ m.child_name }} ({{ "đang chờ bạn duyệt" if m.status == "pending" else "đã liên kết" }})</span>
+    {% for value, label in ([("approved", "Đồng ý"), ("rejected", "Từ chối")] if m.status == "pending" else [("revoked", "Gỡ quyền")]) %}
+    <form method="post" action="/device-links/{{ m.id }}/decide" style="margin:0;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="decision" value="{{ value }}" />
+      <button type="submit">{{ label }}</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</div>
+<script>
+  (function () {
+    var btn = document.getElementById('pair_new_btn');
+    var out = document.getElementById('enroll_result');
+    btn.addEventListener('click', function () {
+      out.textContent = 'Đang tạo mã...';
+      fetch('/api/enroll-code', { method: 'POST' })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          out.textContent = d.enroll_code
+            ? 'Enroll code: ' + d.enroll_code + ' (bé ' + d.child_name + ', hết hạn sau 10 phút)'
+            : (d.error || 'Không tạo được mã.');
+        })
+        .catch(function () { out.textContent = 'Không tạo được mã.'; });
+    });
+    {% if auto_pair %}btn.click(); history.replaceState(null, '', '/dashboard');{% endif %}
+  })();
+</script>
+
 <div class="grid">
   <div class="card">
     <div class="stat-label">Thời gian đã dùng</div>
@@ -253,6 +309,7 @@
   </div>
 </div>
 
+{% if child.is_owner %}
 <div class="card">
   <h3>Quyền riêng tư & Xóa dữ liệu</h3>
   <p class="hint-text">Chỉ lưu siêu dữ liệu cần thiết; không lưu URL đầy đủ, nội dung tin nhắn hay ảnh chụp màn hình.</p>
@@ -262,6 +319,7 @@
     <button type="submit" class="danger">Xóa toàn bộ dữ liệu của con tôi</button>
   </form>
 </div>
+{% endif %}
 
 <div class="card">
   <h3>Nhật ký thay đổi luật (Audit Log)</h3>
@@ -446,24 +504,29 @@
       syncHiddenFields();
     }
 
-    if (confirmBtn) {
-      confirmBtn.addEventListener("click", () => {
+    function addEntry() {
         const raw = (nameInput.value || "").trim().toLowerCase();
         const reason = (reasonInput.value || "").trim();
         if (!raw || !reason) {
           alert("Vui lòng nhập đầy đủ Tên và Lí do chặn.");
-          return;
+          return false;
         }
         const kind = raw.endsWith(".exe") ? "app" : "domain";
         const name = kind === "app" ? normApp(raw) : normDomain(raw);
-        if (!name) return;
+        if (!name) return false;
         entries = entries.filter((e) => !(e.kind === kind && e.name === name));
         entries.push({ kind, name, reason });
         nameInput.value = "";
         reasonInput.value = "";
         renderTable();
-      });
+        return true;
     }
+
+    if (confirmBtn) confirmBtn.addEventListener("click", addEntry);
+    // Enter trong 2 ô này = thêm vào danh sách, không submit form khi mục chưa được thêm
+    [nameInput, reasonInput].forEach((el) => el && el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); addEntry(); }
+    }));
 
     if (tbody) {
       tbody.addEventListener("click", (ev) => {
@@ -476,6 +539,11 @@
 
     if (policyForm) {
       policyForm.addEventListener("submit", (ev) => {
+        // Đã gõ nhưng chưa bấm "Xác nhận": tự thêm, tránh lưu mất mục chặn
+        if ((nameInput.value.trim() || reasonInput.value.trim()) && !addEntry()) {
+          ev.preventDefault();
+          return;
+        }
         syncHiddenFields();
         const missing = entries.filter((e) => !String(e.reason || "").trim());
         if (missing.length) {

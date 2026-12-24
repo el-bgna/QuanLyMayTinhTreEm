@@ -3,7 +3,7 @@
 {% block content %}
 <div class="card" style="max-width:440px;margin:32px auto;">
   <h2>Tạo tài khoản phụ huynh</h2>
-  <p class="hint-text">Mật khẩu cần ít nhất 8 ký tự, gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt.</p>
+  <p class="hint-text">Mật khẩu cần ít nhất 10 ký tự, gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt.</p>
   {% if error %}
   <p class="error-text">{{ error }}</p>
   {% endif %}
@@ -13,14 +13,27 @@
       <input id="email" type="email" name="email" required autocomplete="email" />
     </div>
     <div class="form-group">
-      <label for="password">Mật khẩu (ít nhất 8 ký tự, chữ hoa, thường, số, ký tự đặc biệt)</label>
-      <input id="password" type="password" name="password" minlength="8" required autocomplete="new-password" />
+      <label for="password">Mật khẩu (ít nhất 10 ký tự, chữ hoa, thường, số, ký tự đặc biệt)</label>
+      <input id="password" type="password" name="password" minlength="10" required autocomplete="new-password" />
     </div>
     <div class="form-group">
       <label for="confirm_password">Nhập lại mật khẩu</label>
-      <input id="confirm_password" type="password" name="confirm_password" minlength="8" required autocomplete="new-password" />
+      <input id="confirm_password" type="password" name="confirm_password" minlength="10" required autocomplete="new-password" />
     </div>
+    <input type="hidden" name="pair_mode" id="pair_mode" value="new" />
     <div class="form-group">
+      <label>Cách ghép đôi</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btn_new" class="primary" onclick="setPairMode('new')">Ghép đôi thiết bị mới</button>
+        <button type="button" id="btn_existing" onclick="setPairMode('existing')">Ghép đôi thiết bị cũ bằng ID</button>
+      </div>
+    </div>
+    <div class="form-group" id="existing_box" hidden>
+      <label for="device_id">ID thiết bị (dạng dev_xxxxxxxxxxxx)</label>
+      <input id="device_id" type="text" name="device_id" placeholder="dev_..." />
+      <p class="hint-text">Phụ huynh đang quản lý thiết bị cần đồng ý thì bạn mới xem và điều khiển được.</p>
+    </div>
+    <div class="form-group" id="new_box">
       <label for="child_name">Tên của bé (hồ sơ đầu tiên)</label>
       <input id="child_name" type="text" name="child_name" placeholder="Ví dụ: Minh Anh" required />
     </div>
@@ -30,4 +43,16 @@
     Đã có tài khoản? <a href="/login">Đăng nhập</a>
   </p>
 </div>
+<script>
+  function setPairMode(mode) {
+    var isNew = mode === 'new';
+    document.getElementById('pair_mode').value = mode;
+    document.getElementById('new_box').hidden = !isNew;
+    document.getElementById('existing_box').hidden = isNew;
+    document.getElementById('child_name').required = isNew;
+    document.getElementById('device_id').required = !isNew;
+    document.getElementById('btn_new').className = isNew ? 'primary' : '';
+    document.getElementById('btn_existing').className = isNew ? '' : 'primary';
+  }
+</script>
 {% endblock %}

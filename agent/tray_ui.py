@@ -22,6 +22,31 @@ def format_hms(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{r:02d}"
 
 
+def report_activity_loop():
+    """Gui thoi gian khong thao tac cho agent (service khong tu do duoc)."""
+    import ctypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    sid = ctypes.c_uint()
+    ctypes.windll.kernel32.ProcessIdToSessionId(ctypes.windll.kernel32.GetCurrentProcessId(), ctypes.byref(sid))
+    while True:
+        try:
+            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+            ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
+            idle = ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+            req = urllib.request.Request(
+                f"{LOCAL_AGENT_API}/user-activity",
+                data=json.dumps({"idle_sec": idle, "session_id": sid.value}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=2).close()
+        except Exception:
+            pass
+        time.sleep(3)
+
+
 class ChildTrayApp:
     def __init__(self):
         self.data_lock = threading.Lock()
@@ -621,6 +646,7 @@ class ChildTrayApp:
     def run(self):
         t = threading.Thread(target=self.fetch_local_status, daemon=True)
         t.start()
+        threading.Thread(target=report_activity_loop, daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem("Mở bảng theo dõi của em", lambda: self.root.after(0, self.open_main_window), default=True),

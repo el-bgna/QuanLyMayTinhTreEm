@@ -30,6 +30,10 @@ ACTION_LABELS = {
     "create_enroll_code": "Tạo mã ghép đôi",
     "enroll_device": "Ghép đôi thiết bị mới",
     "register_parent": "Đăng ký tài khoản phụ huynh",
+    "link_request": "Phụ huynh khác xin liên kết",
+    "link_approved": "Đồng ý liên kết phụ huynh",
+    "link_rejected": "Từ chối liên kết phụ huynh",
+    "link_revoked": "Gỡ phụ huynh liên kết",
     "purge_events_90d": "Tự động xóa dữ liệu quá 90 ngày",
 }
 
