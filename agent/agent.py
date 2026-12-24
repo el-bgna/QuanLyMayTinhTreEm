@@ -24,6 +24,7 @@ import uuid
 from app_blocker import AppBlocker
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
+from tray_launcher import start_tray_watchdog
 
 try:
     import websocket
@@ -665,6 +666,8 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             + [{"type": "domain", "name": k, "reason": v} for k, v in domain_reasons.items()]
                         )
                         payload = {
+                            # Khong tra device_id cho trang web khac (request cross-origin co header Origin)
+                            "device_id": "" if self.headers.get("Origin") else str(cfg.get("device_id") or device_id),
                             "child_name": remote.get("child_name") or cfg.get("child_name") or "Bé",
                             "hostname": remote.get("hostname") or (socket.gethostname() or "win11-client"),
                             "remaining_seconds": rem_sec,
@@ -947,6 +950,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             show_transparent_block_popup(title, msg, key=proc_key)
 
     local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
+
+    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
 
     def wipe_local_data(nonce: str) -> None:
         with cfg_lock:

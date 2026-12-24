@@ -25,10 +25,13 @@ python agent.py --server %SERVER_URL% --enroll-code %ENROLL_CODE% --enroll-only 
 sc query OGKAgent >nul 2>&1 && (python agent_service.py remove)
 python agent_service.py --startup delayed install || goto :fail
 sc failure OGKAgent reset= 86400 actions= restart/5000/restart/5000/restart/30000 >nul
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_SZ /d "pythonw.exe \"%DST%\tray_ui.py\"" /f >nul
+set "PYW="
+for /f "delims=" %%P in ('python -c "import sys;print(sys.exec_prefix)"') do set "PYW=%%P\pythonw.exe"
+if not exist "%PYW%" goto :fail
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_SZ /d "\"%PYW%\" \"%DST%\tray_ui.py\"" /f >nul
 net start OGKAgent || goto :fail
 echo.
-echo Da cai xong. Dang xuat roi dang nhap lai de tray tu chay. Log: %DST%\agent.log
+echo Da cai xong. Tray se hien sau khoang 10 giay. Log: %DST%\agent.log
 pause
 exit /b 0
 
