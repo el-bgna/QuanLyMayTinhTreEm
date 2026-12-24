@@ -3,11 +3,7 @@
 {% block content %}
 <div class="card" style="max-width:440px;margin:32px auto;">
   <h2>Tạo tài khoản phụ huynh</h2>
-<<<<<<< HEAD
-  <p class="hint-text">Mật khẩu cần ít nhất 8 ký tự, gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt.</p>
-=======
   <p class="hint-text">Mật khẩu cần ít nhất 10 ký tự, gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt.</p>
->>>>>>> them-enroll-code-and-fix-agent
   {% if error %}
   <p class="error-text">{{ error }}</p>
   {% endif %}
@@ -17,16 +13,6 @@
       <input id="email" type="email" name="email" required autocomplete="email" />
     </div>
     <div class="form-group">
-<<<<<<< HEAD
-      <label for="password">Mật khẩu (ít nhất 8 ký tự, chữ hoa, thường, số, ký tự đặc biệt)</label>
-      <input id="password" type="password" name="password" minlength="8" required autocomplete="new-password" />
-    </div>
-    <div class="form-group">
-      <label for="confirm_password">Nhập lại mật khẩu</label>
-      <input id="confirm_password" type="password" name="confirm_password" minlength="8" required autocomplete="new-password" />
-    </div>
-    <div class="form-group">
-=======
       <label for="password">Mật khẩu (ít nhất 10 ký tự, chữ hoa, thường, số, ký tự đặc biệt)</label>
       <input id="password" type="password" name="password" minlength="10" required autocomplete="new-password" />
     </div>
@@ -48,7 +34,6 @@
       <p class="hint-text">Phụ huynh đang quản lý thiết bị cần đồng ý thì bạn mới xem và điều khiển được.</p>
     </div>
     <div class="form-group" id="new_box">
->>>>>>> them-enroll-code-and-fix-agent
       <label for="child_name">Tên của bé (hồ sơ đầu tiên)</label>
       <input id="child_name" type="text" name="child_name" placeholder="Ví dụ: Minh Anh" required />
     </div>
@@ -58,8 +43,6 @@
     Đã có tài khoản? <a href="/login">Đăng nhập</a>
   </p>
 </div>
-<<<<<<< HEAD
-=======
 <script>
   function setPairMode(mode) {
     var isNew = mode === 'new';
@@ -72,5 +55,4 @@
     document.getElementById('btn_existing').className = isNew ? '' : 'primary';
   }
 </script>
->>>>>>> them-enroll-code-and-fix-agent
 {% endblock %}

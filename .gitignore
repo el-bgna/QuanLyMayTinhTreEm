@@ -34,8 +34,5 @@ agent/config.json
 agent/*.bak
 dashboard/auth_store.json
 server/ogk_server.db*
-<<<<<<< HEAD
-=======
 server/.dashboard_key
 backup_audit_*/
->>>>>>> them-enroll-code-and-fix-agent

@@ -18,11 +18,7 @@ from pydantic import BaseModel
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
-<<<<<<< HEAD
-from server import models
-=======
 from server import audit, models
->>>>>>> them-enroll-code-and-fix-agent
 from server.database import Base, SessionLocal, engine
 
 Base.metadata.create_all(bind=engine)
@@ -42,10 +38,6 @@ def _ensure_sqlite_columns() -> None:
                 if col_name not in existing:
                     conn.execute(text(ddl))
 
-<<<<<<< HEAD
-
-_ensure_sqlite_columns()
-=======
     if "policies" in inspector.get_table_names():
         if "category_block_enabled" not in {c["name"] for c in inspector.get_columns("policies")}:
             with engine.begin() as conn:
@@ -54,7 +46,6 @@ _ensure_sqlite_columns()
 
 _ensure_sqlite_columns()
 audit.install_audit_guards(engine)
->>>>>>> them-enroll-code-and-fix-agent
 
 app = FastAPI(
     title="OGK-Server API",
@@ -70,14 +61,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-<<<<<<< HEAD
-POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
-=======
 from agent.categorizer import CATEGORY_LABELS, UNCLASSIFIED, DomainCategorizer
 
 categorizer = DomainCategorizer()
 POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET") or uuid.uuid4().hex + uuid.uuid4().hex
->>>>>>> them-enroll-code-and-fix-agent
 RETENTION_DAYS = 90
 ONLINE_TTL_SEC = 25
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -223,8 +210,6 @@ def verify_device_token(
     return verify_device_token_str(db, device_id, token)
 
 
-<<<<<<< HEAD
-=======
 def require_dashboard(request: Request) -> None:
     """Chỉ dashboard (có khóa bí mật) được gọi các API của phụ huynh."""
     if not audit.is_dashboard_request(request):
@@ -259,19 +244,12 @@ def accessible_child_ids(db: Session, parent: models.Parent) -> list[int]:
     return sorted({row[0] for row in owned} | {row[0] for row in shared})
 
 
->>>>>>> them-enroll-code-and-fix-agent
 def generate_enroll_code(length: int = 8) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
 def sign_policy_payload(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
-<<<<<<< HEAD
-    raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(blocked_domains))}".encode("utf-8")
-    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-
-
-=======
     raw = f"{device_id}:{version}:{daily_limit}:{','.join(sorted(set(blocked_domains)))}".encode("utf-8")
     return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
@@ -306,7 +284,6 @@ def remember_base_quota(policy: models.Policy) -> None:
         policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
 
 
->>>>>>> them-enroll-code-and-fix-agent
 class AgentWSManager:
     def __init__(self) -> None:
         self._sockets: dict[str, WebSocket] = {}
@@ -434,20 +411,10 @@ def purge_expired_events(db: Session) -> int:
         .delete(synchronize_session=False)
     )
     if deleted:
-<<<<<<< HEAD
-        db.add(
-            models.AuditLog(
-                actor="system_retention",
-                action="purge_events_90d",
-                target="event_logs",
-                detail_json=json.dumps({"deleted_count": deleted, "retention_days": RETENTION_DAYS}),
-            )
-=======
         audit.write_audit(
             db, audit.SYSTEM_ACTOR, "purge_events_90d", "event_logs", audit.SYSTEM_IP,
             f"{deleted} sự kiện quá {RETENTION_DAYS} ngày", "Đã xóa",
             {"deleted_count": deleted},
->>>>>>> them-enroll-code-and-fix-agent
         )
         db.commit()
     return deleted
@@ -474,15 +441,12 @@ def seed_initial_data():
             db.commit()
             db.refresh(parent)
 
-<<<<<<< HEAD
-=======
         # Gắn hồ sơ mẫu với tài khoản mặc định của Dashboard, nếu không sẽ không thấy thiết bị
         default_email = "parent@example.com"
         if not parent.email and not db.query(models.Parent).filter(models.Parent.email == default_email).first():
             parent.email = default_email
             db.commit()
 
->>>>>>> them-enroll-code-and-fix-agent
         child = db.query(models.Child).filter(models.Child.parent_id == parent.id).first()
         if not child:
             child = models.Child(parent_id=parent.id, name="Bé Minh")
@@ -549,8 +513,6 @@ class PolicyUpdateRequest(BaseModel):
     safesearch_enabled: bool = True
     actor: str | None = None
     client_ip: str | None = None
-<<<<<<< HEAD
-=======
     quota_weekday: int | None = None
     quota_weekend: int | None = None
 
@@ -564,7 +526,6 @@ class BlockListRequest(BaseModel):
 
 class CategoryBlockRequest(BaseModel):
     enabled: bool
->>>>>>> them-enroll-code-and-fix-agent
 
 
 class RequestDecisionBody(BaseModel):
@@ -581,8 +542,6 @@ class RegisterParentRequest(BaseModel):
     child_name: str
 
 
-<<<<<<< HEAD
-=======
 class DeviceLinkCreate(BaseModel):
     parent_email: str
     device_id: str
@@ -594,7 +553,6 @@ class DeviceLinkDecision(BaseModel):
     decision: str  # approved | rejected | revoked
 
 
->>>>>>> them-enroll-code-and-fix-agent
 class CommandDispatchRequest(BaseModel):
     action: str
     payload: dict = {}
@@ -632,10 +590,7 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
     domain_stats: dict[str, dict] = {}
     blocked_apps_cnt = 0
     blocked_domains_cnt = 0
-<<<<<<< HEAD
-=======
     category_stats: dict[str, dict] = {}
->>>>>>> them-enroll-code-and-fix-agent
 
     for ev in rows:
         occ = ev.occurred_at
@@ -680,8 +635,6 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
             entry = domain_stats.setdefault(
                 dom_lower, {"domain": dom_lower, "query_count": 0, "blocked_count": 0}
             )
-<<<<<<< HEAD
-=======
             category = detail.get("category")
             if category not in CATEGORY_LABELS:
                 category = categorizer.classify(target)
@@ -693,7 +646,6 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
             )
             cat["query_count"] += 1
             cat["blocked_count"] += int(ev_type == "blocked_domain")
->>>>>>> them-enroll-code-and-fix-agent
             entry["query_count"] += 1
             if ev_type == "blocked_domain":
                 entry["blocked_count"] += 1
@@ -732,10 +684,7 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
         "weekly_series": weekly_series,
         "top_apps": top_apps,
         "top_domains": top_domains,
-<<<<<<< HEAD
-=======
         "category_summary": sorted(category_stats.values(), key=lambda x: x["query_count"], reverse=True),
->>>>>>> them-enroll-code-and-fix-agent
         "blocked_summary": {
             "total": blocked_apps_cnt + blocked_domains_cnt,
             "apps": blocked_apps_cnt,
@@ -784,25 +733,7 @@ def get_child_summary(
                 "ts": e.occurred_at.isoformat() if e.occurred_at else None,
             })
 
-<<<<<<< HEAD
-    log_rows = (
-        db.query(models.AuditLog)
-        .filter(models.AuditLog.target == device.id)
-        .order_by(models.AuditLog.id.desc())
-        .limit(20)
-        .all()
-    )
-    parent_changes = []
-    for log in log_rows:
-        detail = json.loads(log.detail_json or "{}")
-        parent_changes.append({
-            "created_at": log.created_at.isoformat() if getattr(log, "created_at", None) else None,
-            "action": log.action,
-            "new_value": detail.get("new_value") or log.action,
-        })
-=======
     parent_changes = [audit.serialize_log(log) for log in audit.child_audit_rows(db, device.child_id, 50)]
->>>>>>> them-enroll-code-and-fix-agent
 
     limit_min = int(policy.daily_limit_minutes) if policy else 120
     used_sec = max(0, int(device.uptime_sec or 0))
@@ -877,11 +808,7 @@ async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
             db_disc.close()
 
 
-<<<<<<< HEAD
-@app.post("/commands/{device_id}")
-=======
 @app.post("/commands/{device_id}", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 async def dispatch_command(
     device_id: str,
     payload: CommandDispatchRequest,
@@ -896,15 +823,9 @@ async def dispatch_command(
 
     now = utcnow()
     extra = dict(payload.payload or {})
-<<<<<<< HEAD
-    client_ip = _extract_client_ip(request, payload.client_ip)
-    actor_name = (payload.actor or "parent_dashboard").strip()
-    audit_detail: dict = {"action": payload.action, "ip": client_ip}
-=======
     actor_name, client_ip = audit.resolve_identity(request)
     audit_detail: dict = {"action": payload.action}
     lock_before = "Đang khóa" if device.force_locked else "Đang mở"
->>>>>>> them-enroll-code-and-fix-agent
     policy_changed_version: int | None = None
 
     if payload.action == "wipe":
@@ -931,10 +852,7 @@ async def dispatch_command(
 
         policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
         if policy:
-<<<<<<< HEAD
-=======
             remember_base_quota(policy)
->>>>>>> them-enroll-code-and-fix-agent
             old_limit = int(policy.daily_limit_minutes)
             domains = json.loads(policy.blocked_domains_json or "[]")
             policy.daily_limit_minutes = max(0, old_limit + unlock_mins)
@@ -966,20 +884,9 @@ async def dispatch_command(
         audit_detail["new_value"] = "Đồng bộ lại quy tắc mới nhất"
 
     res = await ws_manager.push_command(device_id, payload.action, extra)
-<<<<<<< HEAD
-    db.add(
-        models.AuditLog(
-            actor=actor_name,
-            action=f"ws_cmd_{payload.action}",
-            target=device_id,
-            detail_json=json.dumps({**res, **audit_detail}, ensure_ascii=False),
-        )
-    )
-=======
     old_value = audit_detail.get("old_value") or f"Trạng thái: {lock_before}"
     new_value = audit_detail.get("new_value") or f"Trạng thái: {'Đang khóa' if device.force_locked else 'Đang mở'}"
     audit.write_audit(db, actor_name, f"ws_cmd_{payload.action}", device_id, client_ip, old_value, new_value, {**res, **audit_detail})
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
 
     if policy_changed_version is not None:
@@ -988,11 +895,7 @@ async def dispatch_command(
     return {"ok": True, "device_id": device_id, **res}
 
 
-<<<<<<< HEAD
-@app.get("/commands/ack/{cmd_id}")
-=======
 @app.get("/commands/ack/{cmd_id}", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def get_command_ack(cmd_id: str):
     ack = ws_manager.get_ack(cmd_id)
     if not ack:
@@ -1010,13 +913,8 @@ def health_check():
     }
 
 
-<<<<<<< HEAD
-@app.post("/enroll-codes", status_code=201)
-def create_enroll_code(payload: CreateEnrollCodeRequest, db: Session = Depends(get_db)):
-=======
 @app.post("/enroll-codes", status_code=201, dependencies=[Depends(require_dashboard)])
 def create_enroll_code(payload: CreateEnrollCodeRequest, request: Request, db: Session = Depends(get_db)):
->>>>>>> them-enroll-code-and-fix-agent
     child = db.query(models.Child).filter(models.Child.id == payload.child_id).first()
     if not child:
         raise HTTPException(status_code=404, detail="Child not found")
@@ -1025,11 +923,8 @@ def create_enroll_code(payload: CreateEnrollCodeRequest, request: Request, db: S
     expires_at = utcnow() + timedelta(minutes=10)
     record = models.EnrollCode(code=code, child_id=child.id, expires_at=expires_at, used=False)
     db.add(record)
-<<<<<<< HEAD
-=======
     actor_name, client_ip = audit.resolve_identity(request)
     audit.write_audit(db, actor_name, "create_enroll_code", f"child:{child.id}", client_ip, "Chưa có mã", "Mã ghép đôi mới, hạn 10 phút")
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
     db.refresh(record)
 
@@ -1042,11 +937,7 @@ def create_enroll_code(payload: CreateEnrollCodeRequest, request: Request, db: S
 
 
 @app.post("/enroll")
-<<<<<<< HEAD
-def enroll_device(payload: EnrollRequest, db: Session = Depends(get_db)):
-=======
 def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depends(get_db)):
->>>>>>> them-enroll-code-and-fix-agent
     now = utcnow()
     code_row = (
         db.query(models.EnrollCode)
@@ -1091,10 +982,7 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
 
     db.add(device)
     db.add(policy)
-<<<<<<< HEAD
-=======
     audit.write_audit(db, device_id, "enroll_device", device_id, _extract_client_ip(request), "Chưa ghép đôi", f"Đã ghép đôi máy {payload.hostname}")
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
 
     child = db.query(models.Child).filter(models.Child.id == code_row.child_id).first()
@@ -1120,11 +1008,8 @@ def device_heartbeat(
     device.current_policy_version = payload.policy_version
 
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
-<<<<<<< HEAD
-=======
     if policy:
         apply_daily_quota(policy)
->>>>>>> them-enroll-code-and-fix-agent
     latest_policy_version = policy.policy_version if policy else 1
     wipe_nonce = device.wipe_pending_nonce
 
@@ -1156,37 +1041,19 @@ def device_heartbeat(
 def ack_device_wipe(
     device_id: str,
     payload: WipeAckRequest,
-<<<<<<< HEAD
-=======
     request: Request,
->>>>>>> them-enroll-code-and-fix-agent
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ):
     device = verify_device_token(db, device_id, credentials)
     if device.wipe_pending_nonce and device.wipe_pending_nonce == payload.wipe_nonce:
         device.wipe_pending_nonce = None
-<<<<<<< HEAD
-        db.add(
-            models.AuditLog(
-                actor=device_id,
-                action="agent_wipe_acked",
-                target=device_id,
-                detail_json=json.dumps({"wipe_nonce": payload.wipe_nonce}),
-            )
-        )
-=======
         audit.write_audit(db, device_id, "agent_wipe_acked", device_id, _extract_client_ip(request), "Chờ xóa dữ liệu trên máy", "Đã xóa xong")
->>>>>>> them-enroll-code-and-fix-agent
         db.commit()
     return {"ok": True}
 
 
-<<<<<<< HEAD
-@app.delete("/children/{child_id}/data")
-=======
 @app.delete("/children/{child_id}/data", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def delete_child_data(
     child_id: int,
     request: Request,
@@ -1226,29 +1093,12 @@ def delete_child_data(
             d.force_locked = False
             _next_bonus_epoch(d.id)
 
-<<<<<<< HEAD
-    db.add(
-        models.AuditLog(
-            actor=parent_email or "parent1",
-            action="delete_child_data",
-            target=f"child:{child.id}",
-            detail_json=json.dumps({
-                "ip": _extract_client_ip(request, client_ip),
-                "deleted_events": deleted_events,
-                "deleted_requests": deleted_requests,
-                "wipe_nonce": nonce,
-                "old_value": f"{deleted_events} sự kiện, {deleted_requests} yêu cầu",
-                "new_value": "Đã xóa sạch lịch sử hoạt động (0 bản ghi)",
-            }, ensure_ascii=False),
-        )
-=======
     actor_name, ip_address = audit.resolve_identity(request)
     audit.write_audit(
         db, actor_name, "delete_child_data", f"child:{child.id}", ip_address,
         f"{deleted_events} sự kiện, {deleted_requests} yêu cầu",
         "Đã xóa sạch lịch sử hoạt động (0 bản ghi)",
         {"deleted_events": deleted_events, "deleted_requests": deleted_requests, "wipe_nonce": nonce},
->>>>>>> them-enroll-code-and-fix-agent
     )
     db.commit()
     return {
@@ -1261,9 +1111,6 @@ def delete_child_data(
 
 
 @app.get("/policy/{device_id}")
-<<<<<<< HEAD
-def get_policy(device_id: str, db: Session = Depends(get_db)):
-=======
 def get_policy(
     device_id: str,
     request: Request,
@@ -1272,7 +1119,6 @@ def get_policy(
 ):
     if not audit.is_dashboard_request(request):
         verify_device_token(db, device_id, credentials)
->>>>>>> them-enroll-code-and-fix-agent
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
@@ -1280,16 +1126,6 @@ def get_policy(
     apps = json.loads(policy.blocked_apps_json or "[]")
     raw_sched = json.loads(policy.schedule_7x48_json or "{}")
     reasons = raw_sched.get("_reasons", {}) if isinstance(raw_sched, dict) else {}
-<<<<<<< HEAD
-    clean_sched = {k: v for k, v in raw_sched.items() if k != "_reasons"} if isinstance(raw_sched, dict) else {}
-    sig = policy.signature
-    if not sig or sig == "unsigned" or sig.startswith("dev_sig_"):
-        sig = sign_policy_payload(policy.device_id, policy.policy_version, policy.daily_limit_minutes, domains)
-    return {
-        "device_id": policy.device_id,
-        "policy_version": policy.policy_version,
-        "daily_limit_minutes": policy.daily_limit_minutes,
-=======
     clean_sched = {k: v for k, v in raw_sched.items() if k not in ("_reasons", "_quota")} if isinstance(raw_sched, dict) else {}
     body = {
         "device_id": policy.device_id,
@@ -1297,17 +1133,12 @@ def get_policy(
         "daily_limit_minutes": policy.daily_limit_minutes,
         "quota_weekday": raw_sched.get("_quota", {}).get("weekday", policy.daily_limit_minutes),
         "quota_weekend": raw_sched.get("_quota", {}).get("weekend", policy.daily_limit_minutes),
->>>>>>> them-enroll-code-and-fix-agent
         "schedule_7x48": clean_sched,
         "blocked_domains": domains,
         "blocked_apps": apps,
         "domain_reasons": reasons.get("domains", {}) if isinstance(reasons, dict) else {},
         "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
-<<<<<<< HEAD
-        "signature": sig,
-    }
-=======
         "category_block_enabled": policy.category_block_enabled,
     }
     # Ký toàn bộ chính sách bằng token riêng của từng thiết bị
@@ -1315,7 +1146,6 @@ def get_policy(
     raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     body["signature"] = hmac.new(device.device_token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
     return body
->>>>>>> them-enroll-code-and-fix-agent
 
 
 @app.post("/events")
@@ -1329,15 +1159,10 @@ def ingest_events(
     policy_id = str(policy.policy_version) if policy else "1"
     accepted = 0
     deduplicated = 0
-<<<<<<< HEAD
-    for item in payload.events:
-        exists = db.query(models.EventLog).filter(models.EventLog.idempotency_key == item.idempotency_key).first()
-=======
     seen_keys: set[str] = set()
     for item in payload.events:
         exists = item.idempotency_key in seen_keys or db.query(models.EventLog).filter(models.EventLog.idempotency_key == item.idempotency_key).first()
         seen_keys.add(item.idempotency_key)
->>>>>>> them-enroll-code-and-fix-agent
         if exists:
             deduplicated += 1
             continue
@@ -1347,11 +1172,7 @@ def ingest_events(
             "duration_sec": max(0, int(detail.get("duration_sec", 0) or 0)),
             "policy_id": policy_id,
         }
-<<<<<<< HEAD
-        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source"):
-=======
         for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source", "category"):
->>>>>>> them-enroll-code-and-fix-agent
             if k in detail:
                 safe_detail[k] = detail[k]
         db.add(models.EventLog(
@@ -1370,10 +1191,7 @@ def ingest_events(
 @app.post("/requests", status_code=201)
 def create_access_request(
     payload: AccessRequestCreate,
-<<<<<<< HEAD
-=======
     request: Request,
->>>>>>> them-enroll-code-and-fix-agent
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ):
@@ -1386,20 +1204,13 @@ def create_access_request(
         status="pending",
     )
     db.add(req)
-<<<<<<< HEAD
-=======
     audit.write_audit(db, payload.device_id, "request_created", payload.device_id, _extract_client_ip(request), "Chưa có yêu cầu", f"{payload.request_type}: {payload.target} (lý do: {payload.reason or 'không ghi'})")
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
     db.refresh(req)
     return {"id": req.id, "status": req.status}
 
 
-<<<<<<< HEAD
-@app.get("/requests")
-=======
 @app.get("/requests", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def list_access_requests(db: Session = Depends(get_db)):
     rows = db.query(models.AccessRequest).order_by(models.AccessRequest.id.desc()).all()
     return [
@@ -1416,11 +1227,7 @@ def list_access_requests(db: Session = Depends(get_db)):
     ]
 
 
-<<<<<<< HEAD
-@app.get("/devices")
-=======
 @app.get("/devices", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def list_devices(parent_email: str | None = None, db: Session = Depends(get_db)):
     query = db.query(models.Device)
     if parent_email:
@@ -1428,11 +1235,7 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
         parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
         if not parent:
             return []
-<<<<<<< HEAD
-        child_ids = [c.id for c in db.query(models.Child).filter(models.Child.parent_id == parent.id).all()]
-=======
         child_ids = accessible_child_ids(db, parent)
->>>>>>> them-enroll-code-and-fix-agent
         if not child_ids:
             return []
         query = query.filter(models.Device.child_id.in_(child_ids))
@@ -1457,11 +1260,7 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
     ]
 
 
-<<<<<<< HEAD
-@app.get("/events")
-=======
 @app.get("/events", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def list_events(device_id: str | None = None, limit: int = 100, db: Session = Depends(get_db)):
     query = db.query(models.EventLog)
     if device_id:
@@ -1482,40 +1281,6 @@ def list_events(device_id: str | None = None, limit: int = 100, db: Session = De
 
 
 @app.get("/audit-logs")
-<<<<<<< HEAD
-def list_audit_logs(target: str | None = None, limit: int = 50, db: Session = Depends(get_db)):
-    query = db.query(models.AuditLog)
-    if target:
-        query = query.filter(models.AuditLog.target == target)
-    rows = query.order_by(models.AuditLog.id.desc()).limit(limit).all()
-    return [
-        {
-            "id": log.id,
-            "actor": log.actor,
-            "action": log.action,
-            "target": log.target,
-            "detail": json.loads(log.detail_json or "{}"),
-            "created_at": log.created_at.isoformat() if getattr(log, "created_at", None) else None,
-        }
-        for log in rows
-    ]
-
-
-@app.get("/children")
-def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
-    query = db.query(models.Child)
-    if parent_email:
-        clean_email = parent_email.strip().lower()
-        parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
-        if not parent:
-            return []
-        query = query.filter(models.Child.parent_id == parent.id)
-    rows = query.order_by(models.Child.id.asc()).all()
-    return [{"child_id": c.id, "parent_id": c.parent_id, "name": c.name} for c in rows]
-
-
-@app.put("/policy/{device_id}")
-=======
 def list_audit_logs(
     request: Request,
     child_id: int | None = None,
@@ -1550,20 +1315,10 @@ def list_children(parent_email: str | None = None, db: Session = Depends(get_db)
 
 
 @app.put("/policy/{device_id}", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: Request, db: Session = Depends(get_db)):
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
-<<<<<<< HEAD
-    old_limit = int(policy.daily_limit_minutes)
-    old_domains = json.loads(policy.blocked_domains_json or "[]")
-    old_apps = json.loads(policy.blocked_apps_json or "[]")
-
-    next_version = policy.policy_version + 1
-    clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d and d.strip()]
-    clean_domains = [d for d in clean_domains if d]
-=======
     before = audit.policy_snapshot(policy)
     old_schedule = json.loads(policy.schedule_7x48_json or "{}")
     old_quota = old_schedule.get("_quota", {})
@@ -1571,7 +1326,6 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     next_version = policy.policy_version + 1
     clean_domains = [to_registrable_domain(d) for d in payload.blocked_domains if d and d.strip()]
     clean_domains = list(dict.fromkeys(d for d in clean_domains if d))
->>>>>>> them-enroll-code-and-fix-agent
     clean_apps = [a.strip().lower() for a in payload.blocked_apps if a and a.strip()]
 
     norm_dom_reasons = {
@@ -1604,14 +1358,11 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
 
     sched_to_save = dict(payload.schedule_7x48 or {})
     sched_to_save["_reasons"] = {"domains": domain_reasons, "apps": app_reasons}
-<<<<<<< HEAD
-=======
     sched_to_save["_quota"] = {
         "weekday": payload.quota_weekday if payload.quota_weekday is not None else old_quota.get("weekday", new_limit),
         "weekend": payload.quota_weekend if payload.quota_weekend is not None else old_quota.get("weekend", new_limit),
         "date": datetime.now().strftime("%Y-%m-%d"),
     }
->>>>>>> them-enroll-code-and-fix-agent
 
     policy.policy_version = next_version
     policy.daily_limit_minutes = new_limit
@@ -1628,24 +1379,9 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
         device.force_locked = False
     _next_bonus_epoch(device_id)
 
-<<<<<<< HEAD
-    db.add(models.AuditLog(
-        actor=(payload.actor or "parent1").strip(),
-        action="update_policy",
-        target=device_id,
-        detail_json=json.dumps({
-            "ip": _extract_client_ip(request, payload.client_ip),
-            "policy_version": next_version,
-            "daily_limit_minutes": new_limit,
-            "old_value": f"Hạn mức: {old_limit} phút | Web: {', '.join(old_domains) or 'Trống'} | App: {', '.join(old_apps) or 'Trống'}",
-            "new_value": f"Hạn mức: {new_limit} phút | Web: {', '.join(clean_domains) or 'Trống'} | App: {', '.join(clean_apps) or 'Trống'}",
-        }, ensure_ascii=False),
-    ))
-=======
     old_value, new_value = audit.diff_snapshots(before, audit.policy_snapshot(policy))
     actor_name, client_ip = audit.resolve_identity(request)
     audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": next_version, "daily_limit_minutes": new_limit})
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
     db.refresh(policy)
     await ws_manager.push_command(device_id, "sync_policy", {"policy_version": next_version})
@@ -1663,9 +1399,6 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     }
 
 
-<<<<<<< HEAD
-@app.post("/requests/{request_id}/decision")
-=======
 @app.put("/policy/{device_id}/block-list", dependencies=[Depends(require_dashboard)])
 async def set_block_list(device_id: str, payload: BlockListRequest, request: Request, db: Session = Depends(get_db)):
     """Chỉ lưu danh sách chặn; giữ nguyên hạn mức, lịch, giờ cộng thêm và trạng thái khóa."""
@@ -1724,7 +1457,6 @@ async def set_category_block(device_id: str, payload: CategoryBlockRequest, requ
 
 
 @app.post("/requests/{request_id}/decision", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 async def decide_access_request(request_id: int, payload: RequestDecisionBody, request: Request, db: Session = Depends(get_db)):
     if payload.decision not in ("approved", "rejected"):
         raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
@@ -1748,10 +1480,7 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
             apps = json.loads(policy.blocked_apps_json or "[]")
             changed = False
             if req.request_type == "extend_time" and payload.extra_minutes > 0:
-<<<<<<< HEAD
-=======
                 remember_base_quota(policy)
->>>>>>> them-enroll-code-and-fix-agent
                 old_lim = int(policy.daily_limit_minutes)
                 policy.daily_limit_minutes = max(0, old_lim + int(payload.extra_minutes))
                 old_val_str = f"Hạn mức {old_lim} phút (Chờ duyệt +{payload.extra_minutes}m)"
@@ -1780,30 +1509,11 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
                 policy.updated_at = now
                 policy_changed_version = next_version
 
-<<<<<<< HEAD
-    db.add(models.AuditLog(
-        actor=(payload.actor or "parent1").strip(),
-        action=f"request_{payload.decision}",
-        target=req.device_id,
-        detail_json=json.dumps({
-            "ip": _extract_client_ip(request, payload.client_ip),
-            "request_id": req.id,
-            "device_id": req.device_id,
-            "request_type": req.request_type,
-            "target": req.target,
-            "extra_minutes": req.extra_minutes,
-            "note": payload.note,
-            "old_value": old_val_str,
-            "new_value": new_val_str,
-        }, ensure_ascii=False),
-    ))
-=======
     actor_name, client_ip = audit.resolve_identity(request)
     audit.write_audit(
         db, actor_name, f"request_{payload.decision}", req.device_id, client_ip, old_val_str, new_val_str,
         {"request_id": req.id, "request_type": req.request_type, "target": req.target, "extra_minutes": req.extra_minutes, "note": payload.note},
     )
->>>>>>> them-enroll-code-and-fix-agent
     db.commit()
     db.refresh(req)
     if policy_changed_version is not None:
@@ -1811,44 +1521,19 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
     return {"id": req.id, "status": req.status, "extra_minutes": req.extra_minutes, "decision_note": req.decision_note}
 
 
-<<<<<<< HEAD
-@app.post("/auth/register-parent", status_code=201)
-def register_parent_and_child(payload: RegisterParentRequest, db: Session = Depends(get_db)):
-=======
 @app.post("/auth/register-parent", status_code=201, dependencies=[Depends(require_dashboard)])
 def register_parent_and_child(payload: RegisterParentRequest, request: Request, db: Session = Depends(get_db)):
->>>>>>> them-enroll-code-and-fix-agent
     clean_email = payload.email.strip().lower()
     clean_child_name = payload.child_name.strip()
     if not clean_email or not clean_child_name:
         raise HTTPException(status_code=400, detail="Email and child_name are required")
-<<<<<<< HEAD
-    parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
-    if not parent:
-        base_username = clean_email.split("@")[0][:40] or "parent"
-        candidate_username, suffix = base_username, 1
-        while db.query(models.Parent).filter(models.Parent.username == candidate_username).first():
-            suffix += 1
-            candidate_username = f"{base_username[:35]}_{suffix}"
-        parent = models.Parent(username=candidate_username, email=clean_email, password_hash=payload.password_hash)
-        db.add(parent)
-        db.commit()
-        db.refresh(parent)
-=======
     parent = find_parent(db, clean_email) or create_parent(db, clean_email, payload.password_hash)
->>>>>>> them-enroll-code-and-fix-agent
     child = db.query(models.Child).filter(models.Child.parent_id == parent.id).first()
     if not child:
         child = models.Child(parent_id=parent.id, name=clean_child_name)
         db.add(child)
         db.commit()
         db.refresh(child)
-<<<<<<< HEAD
-    return {"parent_id": parent.id, "email": parent.email, "child_id": child.id, "child_name": child.name}
-
-
-@app.get("/stats/{device_id}")
-=======
         actor_name, client_ip = audit.resolve_identity(request)
         audit.write_audit(db, actor_name, "register_parent", f"child:{child.id}", client_ip, "Chưa có hồ sơ", f"Hồ sơ bé {child.name}")
         db.commit()
@@ -1931,7 +1616,6 @@ def decide_device_link(link_id: int, payload: DeviceLinkDecision, request: Reque
 
 
 @app.get("/stats/{device_id}", dependencies=[Depends(require_dashboard)])
->>>>>>> them-enroll-code-and-fix-agent
 def get_device_stats(device_id: str, days: int = 7, db: Session = Depends(get_db)):
     device = db.query(models.Device).filter(models.Device.id == device_id).first()
     if not device:
