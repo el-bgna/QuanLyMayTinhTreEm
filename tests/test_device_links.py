@@ -29,7 +29,7 @@ def run() -> None:
         device_id = client.post("/enroll", json={"enroll_code": code, "hostname": "vm"}).json()["device_id"]
 
         def devices(email):
-            return [d["device_id"] for d in client.get("/devices", params={"parent_email": email}).json()]
+            return [d["device_id"] for d in client.get("/devices", params={"parent_email": email}, headers=KEY).json()]
 
         body = {"parent_email": OTHER, "device_id": device_id, "password_hash": "x"}
         check("can khoa dashboard", client.post("/device-links", json=body).status_code == 403)

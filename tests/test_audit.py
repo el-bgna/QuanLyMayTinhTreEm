@@ -41,7 +41,9 @@ def run() -> None:
         client.post(f"/commands/{device_id}", json={"action": "lock_now"}, headers=HEADERS)
         request_id = client.post("/requests", json={"device_id": device_id, "request_type": "extend_time", "target": "+15m"}, headers=auth).json()["id"]
         client.post(f"/requests/{request_id}/decision", json={"decision": "rejected"}, headers=HEADERS)
-        client.post(f"/commands/{device_id}", json={"action": "sync_policy", "actor": "gia_mao", "client_ip": "1.2.3.4"})
+        forged_res = client.post(f"/commands/{device_id}", json={"action": "sync_policy"})
+        check("chan lenh khi khong co khoa", forged_res.status_code == 403)
+        client.post(f"/commands/{device_id}", json={"action": "sync_policy"}, headers=HEADERS)
 
         logs = client.get("/audit-logs", params={"child_id": 1}, headers=HEADERS).json()
         actions = {item["action"] for item in logs}
@@ -52,8 +54,6 @@ def run() -> None:
         check("co gia tri cu va moi", "120" in policy_log["old_value"] and "90" in policy_log["new_value"])
         check("co mui gio", policy_log["created_at"].endswith("+00:00"))
         check("khong lo ma ghep doi", code not in json.dumps(logs))
-        forged = next(item for item in logs if item["action"] == "ws_cmd_sync_policy")
-        check("khong gia mao duoc nguoi va IP", forged["actor"] == "khong_xac_thuc" and forged["ip"] != "1.2.3.4")
         check("chan doc nhat ky khi khong co khoa", client.get("/audit-logs").status_code == 403)
         summary = client.get(f"/child-summary/{device_id}", headers=auth).json()
         check("tre xem duoc nhat ky", len(summary["parent_changes"]) >= len(expected))
