@@ -14,21 +14,30 @@ if %errorlevel% geq 8 goto :fail
 if not exist "%DST%\config.json" if exist "%SRC%config.json" copy "%SRC%config.json" "%DST%\" >nul
 cd /d "%DST%"
 
-python -m pip install -r requirements.txt || goto :fail
+set "PY="
+for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
+if not defined PY for /f "delims=" %%i in ('python -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
+if not defined PY (
+    echo Khong tim thay Python. Hay cai Python 3.10+ tu python.org, chon "Install for all users".
+    goto :fail
+)
+for %%i in ("%PY%") do set "PYW=%%~dpipythonw.exe"
+
+"%PY%" -m pip install -r requirements.txt || goto :fail
 
 if exist config.json goto :install
 set /p "SERVER_URL=Dia chi server (vd http://192.168.1.10:8000): "
 set /p "ENROLL_CODE=Ma ghep doi 8 ky tu: "
-python agent.py --server %SERVER_URL% --enroll-code %ENROLL_CODE% --enroll-only || goto :fail
+"%PY%" agent.py --server %SERVER_URL% --enroll-code %ENROLL_CODE% --enroll-only || goto :fail
 
 :install
-sc query OGKAgent >nul 2>&1 && (python agent_service.py remove)
-python agent_service.py --startup delayed install || goto :fail
+sc query OGKAgent >nul 2>&1 && ("%PY%" agent_service.py remove)
+"%PY%" agent_service.py --startup delayed install || goto :fail
 sc failure OGKAgent reset= 86400 actions= restart/5000/restart/5000/restart/30000 >nul
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_SZ /d "pythonw.exe \"%DST%\tray_ui.py\"" /f >nul
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_SZ /d "\"%PYW%\" \"%DST%\tray_ui.py\"" /f >nul
 net start OGKAgent || goto :fail
 echo.
-echo Da cai xong. Dang xuat roi dang nhap lai de tray tu chay. Log: %DST%\agent.log
+echo Da cai xong. Tray se hien sau khoang 10 giay. Log: %DST%\agent.log
 pause
 exit /b 0
 

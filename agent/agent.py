@@ -24,6 +24,7 @@ import uuid
 from app_blocker import AppBlocker
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
+from tray_launcher import start_tray_watchdog
 
 try:
     import websocket
@@ -48,7 +49,8 @@ WARN_THRESHOLDS_SEC = (600, 300, 60)
 GRACE_PERIOD_SEC = 60.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
-POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
+SERVICE_MODE = False  # agent_service.py đặt thành True
+TRAY_STALE_SEC = 10
 STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
 
 _DNS_RESTORE_LOCK = threading.Lock()
@@ -85,46 +87,42 @@ def get_idle_seconds() -> float:
         return 0.0
 
 
-# True khi chay duoi Windows Service (Session 0, khong co man hinh cua tre)
-SERVICE_MODE = False
-_TRAY_IDLE = {"sec": 0.0, "at": 0.0}
-TRAY_REPORT_TTL_SEC = 15.0
+def console_session_id() -> int:
+    return ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
 
 
-def active_console_session() -> int | None:
-    """Phien dang hien tren man hinh va da co nguoi dang nhap, nguoc lai None."""
-    sid = ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
-    if sid == 0xFFFFFFFF:
-        return None
-    buf, size = ctypes.c_void_p(), ctypes.c_uint()
+def console_has_user() -> bool:
+    """True nếu phiên đang hiển thị có người đăng nhập (dùng khi chạy dạng service)."""
+    buf, size = ctypes.c_void_p(), ctypes.c_ulong()
     wts = ctypes.windll.wtsapi32
-    if not wts.WTSQuerySessionInformationW(None, sid, 5, ctypes.byref(buf), ctypes.byref(size)):  # 5 = WTSUserName
-        return None
+    if not wts.WTSQuerySessionInformationW(None, console_session_id(), 5, ctypes.byref(buf), ctypes.byref(size)):
+        return True
     try:
-        return sid if ctypes.wstring_at(buf) else None
+        return bool(ctypes.wstring_at(buf))
     finally:
         wts.WTSFreeMemory(buf)
 
 
-def current_idle_seconds() -> float:
-    if not SERVICE_MODE:
-        return get_idle_seconds()
-    if active_console_session() is None:
-        return float("inf")  # chua ai dang nhap: khong tinh gio
-    if time.monotonic() - _TRAY_IDLE["at"] <= TRAY_REPORT_TTL_SEC:
-        return _TRAY_IDLE["sec"]
-    return 0.0  # tray bi tat: van tinh gio, tre khong lach duoc
+def service_idle_seconds(state_ref: dict) -> float:
+    """Service không đọc được chuột/phím, nên dùng số do tray gửi về."""
+    if not console_has_user():
+        return float("inf")
+    report = state_ref.get("tray_idle")
+    if report:
+        idle, session_id, at = report
+        if session_id == console_session_id() and time.monotonic() - at <= TRAY_STALE_SEC:
+            return idle
+    return 0.0  # tray bị tắt thì vẫn tính giờ
 
 
-def lock_workstation() -> None:
-    if os.name != "nt":
-        return
-    if not SERVICE_MODE:
-        subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
-        return
-    sid = active_console_session()
-    if sid is not None:
-        ctypes.windll.wtsapi32.WTSDisconnectSession(None, sid, False)  # ve man hinh dang nhap
+def lock_screen() -> None:
+    try:
+        if SERVICE_MODE:
+            ctypes.windll.wtsapi32.WTSDisconnectSession(None, console_session_id(), False)
+        else:
+            subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
+    except Exception as exc:
+        safe_log(f"[agent] Khong khoa duoc man hinh: {exc}")
 
 
 def utcnow_iso() -> str:
@@ -355,24 +353,20 @@ def _normalize_domain(raw: str) -> str:
     return d
 
 
-def compute_policy_signature(device_id: str, version: int, daily_limit: int, blocked_domains: list[str]) -> str:
-    clean_domains = sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)})
-    raw = f"{device_id}:{int(version)}:{int(daily_limit)}:{','.join(clean_domains)}".encode("utf-8")
-    return hmac.new(POLICY_HMAC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+def compute_policy_signature(policy: dict, token: str) -> str:
+    body = {k: v for k, v in policy.items() if k != "signature"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
-def verify_and_accept_policy(policy: dict, device_id: str, current_version: int, enqueue_event_fn) -> tuple[bool, str]:
+def verify_and_accept_policy(policy: dict, device_id: str, current_version: int, enqueue_event_fn, token: str) -> tuple[bool, str]:
     ver = int(policy.get("policy_version", current_version))
     if ver < int(current_version):
         enqueue_event_fn("policy_rollback_rejected", device_id, detail={"received_version": ver, "current_version": current_version})
         return False, "rollback_rejected"
-    limit_min = int(policy.get("daily_limit_minutes", 120))
-    domains = list(policy.get("blocked_domains") or [])
     sig = str(policy.get("signature") or "").strip().lower()
-    expected = compute_policy_signature(device_id, ver, limit_min, domains)
-    if not sig or (sig.startswith("dev_sig_") and not STRICT_HMAC):
-        return True, "dev_fallback"
-    if not hmac.compare_digest(expected, sig):
+    expected = compute_policy_signature(policy, token)
+    if policy.get("device_id") != device_id or not hmac.compare_digest(expected.encode(), sig.encode()):
         enqueue_event_fn("policy_tamper_rejected", device_id, detail={"received_version": ver, "signature_prefix": sig[:10]})
         return False, "invalid_hmac"
     return True, "verified"
@@ -600,7 +594,7 @@ class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str) -> ThreadingLocalHTTPServer:
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
     class LocalHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -686,6 +680,8 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             + [{"type": "domain", "name": k, "reason": v} for k, v in domain_reasons.items()]
                         )
                         payload = {
+                            # Khong tra device_id cho trang web khac (request cross-origin co header Origin)
+                            "device_id": "" if self.headers.get("Origin") else str(cfg.get("device_id") or device_id),
                             "child_name": remote.get("child_name") or cfg.get("child_name") or "Bé",
                             "hostname": remote.get("hostname") or (socket.gethostname() or "win11-client"),
                             "remaining_seconds": rem_sec,
@@ -720,13 +716,18 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
         def do_POST(self):
             try:
                 if self.path == "/user-activity":
+                    if self.headers.get("Origin"):  # chỉ nhận từ tray, không nhận từ trang web
+                        self.send_response(403)
+                        self.end_headers()
+                        return
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-                    # Bo qua tray cua phien khac (vd: tai khoan da chuyen di)
-                    if not SERVICE_MODE or data.get("session_id") == active_console_session():
-                        _TRAY_IDLE.update(sec=float(data.get("idle_sec", 0)), at=time.monotonic())
-                    self.send_response(204); self.end_headers()
-                elif self.path == "/child-request":
+                    with cfg_lock:
+                        state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     subject_raw = str(data.get("subject") or "").strip()
@@ -761,7 +762,6 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
 
 
 def main(argv: list[str] | None = None, stop_event: threading.Event | None = None) -> None:
-    stop_event = stop_event or threading.Event()
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
     parser.add_argument("--enroll-code", default="")
@@ -773,6 +773,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     parser.add_argument("--no-capture-dns", action="store_true")
     parser.add_argument("--enroll-only", action="store_true")
     args = parser.parse_args(argv)
+    stop_event = stop_event or threading.Event()
 
     cleanup_stale_dns_backups()
     atexit.register(restore_system_dns)
@@ -806,6 +807,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         save_config(cfg)
 
     if args.enroll_only:
+        print("Ghep doi thanh cong.")
         return
 
     cfg["server_url"] = server_url
@@ -867,7 +869,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     if bool(args.capture_dns) and not bool(args.no_capture_dns):
         disable_browser_doh_policies()
-
         def capture_dns_worker() -> None:
             # Service co the khoi dong truoc khi co mang: thu lai cho den khi duoc
             while not stop_event.is_set():
@@ -921,7 +922,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 state_ref["force_locked"] = True
                 threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
                 if os.name == "nt":
-                    threading.Thread(target=lock_workstation, daemon=True).start()
+                    threading.Thread(target=lock_screen, daemon=True).start()
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
@@ -973,6 +974,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
 
+    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
+
     def wipe_local_data(nonce: str) -> None:
         with cfg_lock:
             if cfg.get("last_wipe_nonce") != nonce:
@@ -1023,7 +1026,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     hb_latest_ver = int(hb.get("latest_policy_version", current_ver))
                     need_sync = bool(hb.get("need_sync"))
                     if need_sync or hb_latest_ver != current_ver or not first_sync_done or force_sync_now:
-                        pol_resp = api_request(f"{server_url}/policy/{device_id}", method="GET", timeout=2.5)
+                        pol_resp = api_request(f"{server_url}/policy/{device_id}", method="GET", token=token, timeout=2.5)
                         if isinstance(pol_resp, dict):
                             fetched_policy = pol_resp
                 safe_log(f"[agent] Heartbeat OK | v={current_ver}->{hb_latest_ver} | used={used_now // 60}m")
@@ -1050,7 +1053,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     state_ref["last_summary_mono"] = time.monotonic()
                     state_ref["remote_summary"] = remote_summary
                 if isinstance(fetched_policy, dict):
-                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event)
+                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, token)
                     if ok_pol:
                         cfg["policy"] = fetched_policy
                         cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))
@@ -1095,7 +1098,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
 
     try:
-        while not stop_event.is_set():
+        while not (stop_event and stop_event.is_set()):
             now_mono = time.monotonic()
             elapsed = max(0, int(now_mono - last_tick))
             if elapsed > 60:  # máy vừa ngủ/treo: không tính khoảng này
@@ -1103,7 +1106,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             else:
                 last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
-            idle_sec = current_idle_seconds()
+            idle_sec = service_idle_seconds(state_ref) if SERVICE_MODE else get_idle_seconds()
             is_idle = idle_sec > IDLE_LIMIT_SEC
 
             with cfg_lock:
@@ -1188,7 +1191,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             if do_lock_apps:
                 enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
             if do_lock_ws:
-                threading.Thread(target=lock_workstation, daemon=True).start()
+                threading.Thread(target=lock_screen, daemon=True).start()
 
             if blocker_results:
                 new_events = [
@@ -1205,7 +1208,10 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     cfg.setdefault("offline_queue", []).extend(new_events)
                     flush_config_locked()
 
-            stop_event.wait(max(2, args.interval))
+            if stop_event:
+                stop_event.wait(max(2, args.interval))
+            else:
+                time.sleep(max(2, args.interval))
     except KeyboardInterrupt:
         safe_log("\n[agent] Da dung theo yeu cau (Ctrl+C).")
     finally:

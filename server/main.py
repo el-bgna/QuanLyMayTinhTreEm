@@ -12,14 +12,14 @@ from urllib.parse import urlparse
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
-from server import audit, models
+from server import access, audit, models
 from server.database import Base, SessionLocal, engine
+from server.rate_limit import RateLimiter
 
 Base.metadata.create_all(bind=engine)
 
@@ -53,18 +53,10 @@ app = FastAPI(
     version="0.3.1",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 from agent.categorizer import CATEGORY_LABELS, UNCLASSIFIED, DomainCategorizer
 
 categorizer = DomainCategorizer()
-POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET", "ogk_dev_secret_key_change_in_prod")
+POLICY_HMAC_SECRET = os.getenv("OGK_HMAC_SECRET") or uuid.uuid4().hex + uuid.uuid4().hex
 RETENTION_DAYS = 90
 ONLINE_TTL_SEC = 25
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -174,12 +166,7 @@ def is_device_recently_seen(device: models.Device, now: datetime | None = None, 
     return (ref - last).total_seconds() <= ttl_sec
 
 
-def _extract_client_ip(request: Request, forwarded_ip: str | None = None) -> str:
-    if forwarded_ip and forwarded_ip.strip() and forwarded_ip.strip() != "unknown":
-        return forwarded_ip.strip()
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
+def _extract_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
@@ -210,6 +197,12 @@ def verify_device_token(
     return verify_device_token_str(db, device_id, token)
 
 
+def require_dashboard(request: Request) -> None:
+    """Chỉ dashboard (có khóa bí mật) được gọi các API của phụ huynh."""
+    if not audit.is_dashboard_request(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
 def find_parent(db: Session, email: str) -> models.Parent | None:
     return db.query(models.Parent).filter(models.Parent.email == email.strip().lower()).first()
 
@@ -225,17 +218,6 @@ def create_parent(db: Session, email: str, password_hash: str) -> models.Parent:
     db.commit()
     db.refresh(parent)
     return parent
-
-
-def accessible_child_ids(db: Session, parent: models.Parent) -> list[int]:
-    """Con của chính mình + con được phụ huynh chính đồng ý chia sẻ."""
-    owned = db.query(models.Child.id).filter(models.Child.parent_id == parent.id).all()
-    shared = (
-        db.query(models.ChildGuardian.child_id)
-        .filter(models.ChildGuardian.parent_id == parent.id, models.ChildGuardian.status == "approved")
-        .all()
-    )
-    return sorted({row[0] for row in owned} | {row[0] for row in shared})
 
 
 def generate_enroll_code(length: int = 8) -> str:
@@ -347,6 +329,7 @@ class AgentWSManager:
 
 
 ws_manager = AgentWSManager()
+enroll_limiter = RateLimiter(10, 600)
 
 
 def to_registrable_domain(raw: str) -> str:
@@ -509,6 +492,13 @@ class PolicyUpdateRequest(BaseModel):
     client_ip: str | None = None
     quota_weekday: int | None = None
     quota_weekend: int | None = None
+
+
+class BlockListRequest(BaseModel):
+    blocked_domains: list[str] = []
+    blocked_apps: list[str] = []
+    domain_reasons: dict[str, str] = {}
+    app_reasons: dict[str, str] = {}
 
 
 class CategoryBlockRequest(BaseModel):
@@ -795,16 +785,15 @@ async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
             db_disc.close()
 
 
-@app.post("/commands/{device_id}")
+@app.post("/commands/{device_id}", dependencies=[Depends(require_dashboard)])
 async def dispatch_command(
     device_id: str,
     payload: CommandDispatchRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    device = db.query(models.Device).filter(models.Device.id == device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
+    parent = access.current_parent(request, db)
+    device = access.owned_device(db, parent, device_id)
     if payload.action not in ALLOWED_COMMAND_ACTIONS:
         raise HTTPException(status_code=400, detail="Unsupported command action")
 
@@ -883,9 +872,11 @@ async def dispatch_command(
 
 
 @app.get("/commands/ack/{cmd_id}")
-def get_command_ack(cmd_id: str):
+def get_command_ack(cmd_id: str, request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
     ack = ws_manager.get_ack(cmd_id)
-    if not ack:
+    owned: bool = bool(ack) and ack["device_id"] in access.owned_device_ids(db, parent)
+    if not owned:
         return {"acked": False, "cmd_id": cmd_id}
     return {"acked": True, **ack}
 
@@ -900,11 +891,10 @@ def health_check():
     }
 
 
-@app.post("/enroll-codes", status_code=201)
+@app.post("/enroll-codes", status_code=201, dependencies=[Depends(require_dashboard)])
 def create_enroll_code(payload: CreateEnrollCodeRequest, request: Request, db: Session = Depends(get_db)):
-    child = db.query(models.Child).filter(models.Child.id == payload.child_id).first()
-    if not child:
-        raise HTTPException(status_code=404, detail="Child not found")
+    parent = access.current_parent(request, db)
+    child = access.owned_child(db, parent, payload.child_id)
 
     code = generate_enroll_code(8)
     expires_at = utcnow() + timedelta(minutes=10)
@@ -925,6 +915,9 @@ def create_enroll_code(payload: CreateEnrollCodeRequest, request: Request, db: S
 
 @app.post("/enroll")
 def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depends(get_db)):
+    allowed: bool = enroll_limiter.allow(_extract_client_ip(request))
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many attempts")
     now = utcnow()
     code_row = (
         db.query(models.EnrollCode)
@@ -1040,22 +1033,14 @@ def ack_device_wipe(
     return {"ok": True}
 
 
-@app.delete("/children/{child_id}/data")
+@app.delete("/children/{child_id}/data", dependencies=[Depends(require_dashboard)])
 def delete_child_data(
     child_id: int,
     request: Request,
-    parent_email: str | None = None,
-    client_ip: str | None = None,
     db: Session = Depends(get_db),
 ):
-    child = db.query(models.Child).filter(models.Child.id == child_id).first()
-    if not child:
-        raise HTTPException(status_code=404, detail="Child not found")
-
-    if parent_email:
-        parent = db.query(models.Parent).filter(models.Parent.email == parent_email.strip().lower()).first()
-        if not parent or child.parent_id != parent.id:
-            raise HTTPException(status_code=403, detail="Forbidden")
+    parent = access.current_parent(request, db)
+    child = access.primary_child(db, parent, child_id)
 
     devices = db.query(models.Device).filter(models.Device.child_id == child.id).all()
     device_ids = [d.id for d in devices]
@@ -1098,7 +1083,16 @@ def delete_child_data(
 
 
 @app.get("/policy/{device_id}")
-def get_policy(device_id: str, db: Session = Depends(get_db)):
+def get_policy(
+    device_id: str,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+):
+    if credentials:
+        verify_device_token(db, device_id, credentials)
+    else:
+        access.owned_device(db, access.current_parent(request, db), device_id)
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
@@ -1107,10 +1101,7 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
     raw_sched = json.loads(policy.schedule_7x48_json or "{}")
     reasons = raw_sched.get("_reasons", {}) if isinstance(raw_sched, dict) else {}
     clean_sched = {k: v for k, v in raw_sched.items() if k not in ("_reasons", "_quota")} if isinstance(raw_sched, dict) else {}
-    sig = policy.signature
-    if not sig or sig == "unsigned" or sig.startswith("dev_sig_"):
-        sig = sign_policy_payload(policy.device_id, policy.policy_version, policy.daily_limit_minutes, domains)
-    return {
+    body = {
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
         "daily_limit_minutes": policy.daily_limit_minutes,
@@ -1123,8 +1114,12 @@ def get_policy(device_id: str, db: Session = Depends(get_db)):
         "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
         "category_block_enabled": policy.category_block_enabled,
-        "signature": sig,
     }
+    # Ký toàn bộ chính sách bằng token riêng của từng thiết bị
+    device = db.query(models.Device).filter(models.Device.id == device_id).first()
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    body["signature"] = hmac.new(device.device_token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    return body
 
 
 @app.post("/events")
@@ -1190,8 +1185,10 @@ def create_access_request(
 
 
 @app.get("/requests")
-def list_access_requests(db: Session = Depends(get_db)):
-    rows = db.query(models.AccessRequest).order_by(models.AccessRequest.id.desc()).all()
+def list_access_requests(request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    device_ids = access.owned_device_ids(db, parent)
+    rows = db.query(models.AccessRequest).filter(models.AccessRequest.device_id.in_(device_ids)).order_by(models.AccessRequest.id.desc()).all()
     return [
         {
             "id": r.id,
@@ -1207,17 +1204,9 @@ def list_access_requests(db: Session = Depends(get_db)):
 
 
 @app.get("/devices")
-def list_devices(parent_email: str | None = None, db: Session = Depends(get_db)):
-    query = db.query(models.Device)
-    if parent_email:
-        clean_email = parent_email.strip().lower()
-        parent = db.query(models.Parent).filter(models.Parent.email == clean_email).first()
-        if not parent:
-            return []
-        child_ids = accessible_child_ids(db, parent)
-        if not child_ids:
-            return []
-        query = query.filter(models.Device.child_id.in_(child_ids))
+def list_devices(request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    query = access.owned_devices_query(db, parent)
     now = utcnow()
     rows = query.order_by(models.Device.last_seen.desc()).all()
     return [
@@ -1240,8 +1229,10 @@ def list_devices(parent_email: str | None = None, db: Session = Depends(get_db))
 
 
 @app.get("/events")
-def list_events(device_id: str | None = None, limit: int = 100, db: Session = Depends(get_db)):
-    query = db.query(models.EventLog)
+def list_events(request: Request, device_id: str | None = None, limit: int = 100, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    query = db.query(models.EventLog).filter(models.EventLog.device_id.in_(access.owned_device_ids(db, parent)))
+    limit = max(1, min(limit, 500))
     if device_id:
         query = query.filter(models.EventLog.device_id == device_id)
     rows = query.order_by(models.EventLog.id.desc()).limit(limit).all()
@@ -1266,35 +1257,35 @@ def list_audit_logs(
     limit: int = 50,
     db: Session = Depends(get_db),
 ):
-    allowed: bool = audit.is_dashboard_request(request)
-    if not allowed:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    parent = access.current_parent(request, db)
     limit = max(1, min(limit, 500))
     if child_id is not None:
-        rows = audit.child_audit_rows(db, child_id, limit)
+        child_ids = [access.owned_child(db, parent, child_id).id]
     else:
-        rows = db.query(models.AuditLog).order_by(models.AuditLog.id.desc()).limit(limit).all()
+        child_ids = access.accessible_child_ids(db, parent)
+    found = {}
+    for owned_id in child_ids:
+        for log in audit.child_audit_rows(db, owned_id, limit):
+            found[log.id] = log
+    rows = [found[key] for key in sorted(found, reverse=True)][:limit]
     return [audit.serialize_log(log) for log in rows]
 
 
 @app.get("/children")
-def list_children(parent_email: str | None = None, db: Session = Depends(get_db)):
-    query = db.query(models.Child)
-    parent = None
-    if parent_email:
-        parent = find_parent(db, parent_email)
-        if not parent:
-            return []
-        query = query.filter(models.Child.id.in_(accessible_child_ids(db, parent)))
-    rows = query.order_by(models.Child.id.asc()).all()
+def list_children(request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    child_ids = access.accessible_child_ids(db, parent)
+    rows = db.query(models.Child).filter(models.Child.id.in_(child_ids)).order_by(models.Child.id.asc()).all()
     return [
-        {"child_id": c.id, "parent_id": c.parent_id, "name": c.name, "is_owner": bool(parent and c.parent_id == parent.id)}
+        {"child_id": c.id, "parent_id": c.parent_id, "name": c.name, "is_owner": c.parent_id == parent.id}
         for c in rows
     ]
 
 
-@app.put("/policy/{device_id}")
+@app.put("/policy/{device_id}", dependencies=[Depends(require_dashboard)])
 async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    access.owned_device(db, parent, device_id)
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
@@ -1378,8 +1369,46 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     }
 
 
-@app.put("/policy/{device_id}/category-block")
+@app.put("/policy/{device_id}/block-list", dependencies=[Depends(require_dashboard)])
+async def set_block_list(device_id: str, payload: BlockListRequest, request: Request, db: Session = Depends(get_db)):
+    """Chỉ lưu danh sách chặn; giữ nguyên hạn mức, lịch, giờ cộng thêm và trạng thái khóa."""
+    access.owned_device(db, access.current_parent(request, db), device_id)
+    policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    before = audit.policy_snapshot(policy)
+
+    domains = list(dict.fromkeys(d for d in (to_registrable_domain(x) for x in payload.blocked_domains) if d))
+    apps = list(dict.fromkeys(a.strip().lower() for a in payload.blocked_apps if a.strip()))
+    dom_reasons = {to_registrable_domain(k): v.strip() for k, v in payload.domain_reasons.items()}
+    app_reasons = {k.strip().lower(): v.strip() for k, v in payload.app_reasons.items()}
+    missing = [x for x in domains if not dom_reasons.get(x)] + [x for x in apps if not app_reasons.get(x)]
+    if missing:
+        raise HTTPException(status_code=400, detail="Thiếu lí do chặn: " + ", ".join(missing))
+
+    sched = json.loads(policy.schedule_7x48_json or "{}")
+    sched["_reasons"] = {
+        "domains": {d: dom_reasons[d] for d in domains},
+        "apps": {a: app_reasons[a] for a in apps},
+    }
+    policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
+    policy.blocked_domains_json = json.dumps(domains)
+    policy.blocked_apps_json = json.dumps(apps)
+    policy.policy_version = policy.policy_version + 1
+    policy.signature = sign_policy_payload(device_id, policy.policy_version, policy.daily_limit_minutes, domains)
+    policy.updated_at = utcnow()
+
+    old_value, new_value = audit.diff_snapshots(before, audit.policy_snapshot(policy))
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
+    db.commit()
+    await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
+    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps}
+
+
+@app.put("/policy/{device_id}/category-block", dependencies=[Depends(require_dashboard)])
 async def set_category_block(device_id: str, payload: CategoryBlockRequest, request: Request, db: Session = Depends(get_db)):
+    access.owned_device(db, access.current_parent(request, db), device_id)
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
@@ -1397,13 +1426,15 @@ async def set_category_block(device_id: str, payload: CategoryBlockRequest, requ
     return {"category_block_enabled": policy.category_block_enabled, "policy_version": policy.policy_version}
 
 
-@app.post("/requests/{request_id}/decision")
+@app.post("/requests/{request_id}/decision", dependencies=[Depends(require_dashboard)])
 async def decide_access_request(request_id: int, payload: RequestDecisionBody, request: Request, db: Session = Depends(get_db)):
     if payload.decision not in ("approved", "rejected"):
         raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
     req = db.query(models.AccessRequest).filter(models.AccessRequest.id == request_id).first()
     if not req:
         raise HTTPException(status_code=404, detail="Request not found")
+    parent = access.current_parent(request, db)
+    access.owned_device(db, parent, req.device_id)
 
     now = utcnow()
     old_val_str = f"Yêu cầu #{req.id} ({req.target}): {req.status}"
@@ -1462,8 +1493,11 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
     return {"id": req.id, "status": req.status, "extra_minutes": req.extra_minutes, "decision_note": req.decision_note}
 
 
-@app.post("/auth/register-parent", status_code=201)
+@app.post("/auth/register-parent", status_code=201, dependencies=[Depends(require_dashboard)])
 def register_parent_and_child(payload: RegisterParentRequest, request: Request, db: Session = Depends(get_db)):
+    trusted: bool = audit.is_dashboard_request(request)
+    if not trusted:
+        raise HTTPException(status_code=403, detail="Forbidden")
     clean_email = payload.email.strip().lower()
     clean_child_name = payload.child_name.strip()
     if not clean_email or not clean_child_name:
@@ -1486,6 +1520,7 @@ def create_device_link(payload: DeviceLinkCreate, request: Request, db: Session 
     if not audit.is_dashboard_request(request):
         raise HTTPException(status_code=403, detail="Forbidden")
     email = payload.parent_email.strip().lower()
+    access.require_actor(request, email)
     device = db.query(models.Device).filter(models.Device.id == payload.device_id.strip().lower()).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -1494,7 +1529,7 @@ def create_device_link(payload: DeviceLinkCreate, request: Request, db: Session 
         if not email or not payload.password_hash:
             raise HTTPException(status_code=400, detail="Parent account required")
         parent = create_parent(db, email, payload.password_hash)
-    if device.child_id in accessible_child_ids(db, parent):
+    if device.child_id in access.accessible_child_ids(db, parent):
         raise HTTPException(status_code=409, detail="Already linked")
     link = db.query(models.ChildGuardian).filter_by(child_id=device.child_id, parent_id=parent.id).first()
     if not link:
@@ -1509,8 +1544,7 @@ def create_device_link(payload: DeviceLinkCreate, request: Request, db: Session 
 
 @app.get("/device-links")
 def list_device_links(parent_email: str, request: Request, db: Session = Depends(get_db)):
-    if not audit.is_dashboard_request(request):
-        raise HTTPException(status_code=403, detail="Forbidden")
+    access.require_actor(request, parent_email)
     result = {"managed": [], "waiting": []}
     parent = find_parent(db, parent_email)
     if not parent:
@@ -1533,8 +1567,7 @@ def list_device_links(parent_email: str, request: Request, db: Session = Depends
 
 @app.post("/device-links/{link_id}/decision")
 def decide_device_link(link_id: int, payload: DeviceLinkDecision, request: Request, db: Session = Depends(get_db)):
-    if not audit.is_dashboard_request(request):
-        raise HTTPException(status_code=403, detail="Forbidden")
+    access.require_actor(request, payload.parent_email)
     if payload.decision not in ("approved", "rejected", "revoked"):
         raise HTTPException(status_code=400, detail="Invalid decision")
     link = db.query(models.ChildGuardian).filter(models.ChildGuardian.id == link_id).first()
@@ -1557,8 +1590,6 @@ def decide_device_link(link_id: int, payload: DeviceLinkDecision, request: Reque
 
 
 @app.get("/stats/{device_id}")
-def get_device_stats(device_id: str, days: int = 7, db: Session = Depends(get_db)):
-    device = db.query(models.Device).filter(models.Device.id == device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
+def get_device_stats(device_id: str, request: Request, days: int = 7, db: Session = Depends(get_db)):
+    device = access.owned_device(db, access.current_parent(request, db), device_id)
     return _build_device_stats(db, device, days=days)
