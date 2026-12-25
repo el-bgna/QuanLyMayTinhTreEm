@@ -1,3 +1,4 @@
+import base64
 import os
 from pathlib import Path
 import re
@@ -6,10 +7,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ.setdefault("OGK_DATA_KEY", base64.b64encode(os.urandom(32)).decode())
 WORK = Path(tempfile.mkdtemp())
 (WORK / "server").mkdir()
 os.chdir(WORK)
 os.environ["OGK_DB_URL"] = f"sqlite:///{(WORK / 'server' / 'ogk_server.db').as_posix()}"
+os.environ["OGK_AUTH_STORE"] = str(WORK / "auth_store.json")
+os.environ["OGK_ADMIN_STORE"] = str(WORK / "admin_store.json")
 
 from fastapi.testclient import TestClient
 

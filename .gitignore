@@ -35,4 +35,6 @@ agent/*.bak
 dashboard/auth_store.json
 server/ogk_server.db*
 server/.dashboard_key
+server/.data_key
+dashboard/admin_store.json
 backup_audit_*/

@@ -132,8 +132,8 @@ class LocalDNSProxy:
         self._last_logged: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._sock: socket.socket | None = None
-        self._thread: threading.Thread | None = None
+        self._socks: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
         self._pool: ThreadPoolExecutor | None = None
         self.upstream_list: list[tuple[str, int]] = []
         self.upstream_dns: tuple[str, int] = DEFAULT_UPSTREAMS[0]
@@ -203,9 +203,16 @@ class LocalDNSProxy:
                 return None
         return SAFESEARCH_TARGET_MAP.get(_normalize_domain(domain))
 
+    def _prefer_upstream(self, addr: tuple[str, int]) -> None:
+        """Dua may chu vua tra loi len dau, de lan sau khong phai cho may chu chet."""
+        with self._lock:
+            if addr in self.upstream_list and self.upstream_list[0] != addr:
+                self.upstream_list.remove(addr)
+                self.upstream_list.insert(0, addr)
+
     def _forward_upstream(self, query: bytes) -> bytes | None:
         with self._lock:
-            targets = list(self.upstream_list[:2])
+            targets = list(self.upstream_list)
         for addr in targets:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as up:
@@ -213,22 +220,21 @@ class LocalDNSProxy:
                     up.sendto(query, addr)
                     resp, _ = up.recvfrom(4096)
                     if resp:
+                        self._prefer_upstream(addr)
                         return resp
             except Exception:
                 continue
         return None
 
-    def _send_safe(self, payload: bytes, addr: tuple[str, int]) -> bool:
-        if not self._sock:
-            return False
+    def _send_safe(self, payload: bytes, addr: tuple, sock: socket.socket) -> bool:
         try:
-            self._sock.sendto(payload, addr)
+            sock.sendto(payload, addr)
             return True
         except OSError:
             return False
 
-    def _handle_packet(self, data: bytes, addr: tuple[str, int]) -> None:
-        if len(data) < 12 or not self._sock:
+    def _handle_packet(self, data: bytes, addr: tuple, sock: socket.socket) -> None:
+        if len(data) < 12:
             return
         try:
             qname, qend = _parse_qname(data, 12)
@@ -240,7 +246,7 @@ class LocalDNSProxy:
         qtype = _parse_qtype(data, qend)
 
         if self._is_blocked(qname):
-            if self._send_safe(_build_nxdomain(data, qend), addr):
+            if self._send_safe(_build_nxdomain(data, qend), addr, sock):
                 self._emit_event("blocked_domain", qname)
             return
 
@@ -248,7 +254,7 @@ class LocalDNSProxy:
         if ss_target:
             if qtype == 1:
                 ips = _resolve_ipv4_list(ss_target) or (["204.79.197.220"] if "bing" in ss_target else [])
-                if ips and self._send_safe(_build_a_response(data, qend, ips), addr):
+                if ips and self._send_safe(_build_a_response(data, qend, ips), addr, sock):
                     self._emit_event("domain_query", qname)
                     return
             elif qtype == 28:
@@ -256,63 +262,79 @@ class LocalDNSProxy:
                 flags = struct.pack("!H", 0x8180)
                 qdcount = struct.unpack("!H", data[4:6])[0]
                 question = data[12 : qend + 4] if qend + 4 <= len(data) else data[12:qend]
-                if self._send_safe(tx_id + flags + struct.pack("!HHHH", qdcount, 0, 0, 0) + question, addr):
+                if self._send_safe(tx_id + flags + struct.pack("!HHHH", qdcount, 0, 0, 0) + question, addr, sock):
                     self._emit_event("domain_query", qname)
                     return
 
         resp = self._forward_upstream(data)
         if resp:
-            if self._send_safe(resp, addr) and qtype in (1, 28, 65):
+            if self._send_safe(resp, addr, sock) and qtype in (1, 28, 65):
                 self._emit_event("domain_query", qname)
         else:
-            self._send_safe(_build_servfail(data, qend), addr)
+            self._send_safe(_build_servfail(data, qend), addr, sock)
 
-    def _serve(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    def _serve(self, host: str) -> None:
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        try:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+        except OSError as exc:
+            print(f"[dns_proxy] May khong ho tro {host}: {exc}")
+            return
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.bind((self.listen_host, self.listen_port))
+            sock.bind((host, self.listen_port))
         except OSError as exc:
-            print(f"[dns_proxy] Khong bind duoc {self.listen_host}:{self.listen_port}: {exc}")
+            print(f"[dns_proxy] Khong bind duoc {host}:{self.listen_port}: {exc}")
             sock.close()
             return
         sock.settimeout(0.5)
-        self._sock = sock
-        pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="ogk_dns")
-        self._pool = pool
-        print(f"[dns_proxy] Dang lang nghe tai {self.listen_host}:{self.listen_port}")
+        self._socks.append(sock)
+        print(f"[dns_proxy] Dang lang nghe tai {host}:{self.listen_port}")
         try:
             while not self._stop_event.is_set():
                 try:
                     data, addr = sock.recvfrom(4096)
                 except socket.timeout:
                     continue
-                except OSError:
-                    break
+                except ConnectionResetError:
+                    # Windows: ben hoi da dong cong truoc khi nhan tra loi; socket van dung duoc
+                    continue
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    print(f"[dns_proxy] Loi nhan goi: {exc}")
+                    self._stop_event.wait(0.5)
+                    continue
                 try:
-                    pool.submit(self._handle_packet, data, addr)
-                except RuntimeError:
+                    self._pool.submit(self._handle_packet, data, addr, sock)
+                except (RuntimeError, AttributeError):
                     break
         finally:
-            pool.shutdown(wait=False)
-            self._pool = None
             try:
                 sock.close()
             except OSError:
                 pass
 
     def start(self) -> bool:
-        if self._thread and self._thread.is_alive():
+        if any(t.is_alive() for t in self._threads):
             return True
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="ogk_dns")
+        # Windows duoc tro ca DNS IPv6 ve ::1 nen phai nghe ca hai
+        hosts = [self.listen_host] + (["::1"] if self.listen_host == "127.0.0.1" else [])
+        self._threads = [threading.Thread(target=self._serve, args=(host,), daemon=True) for host in hosts]
+        for thread in self._threads:
+            thread.start()
         return True
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._sock:
+        for sock in self._socks:
             try:
-                self._sock.close()
+                sock.close()
             except OSError:
                 pass
+        self._socks = []
+        if self._pool:
+            self._pool.shutdown(wait=False)
+            self._pool = None

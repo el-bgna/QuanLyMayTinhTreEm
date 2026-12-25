@@ -51,8 +51,8 @@ Nhấn `Ctrl+C` để dừng, sau đó chạy `net start OGKAgent`. Không chạ
 
 ## 6. Cập nhật, ghép đôi lại, gỡ cài đặt
 
-- **Cập nhật code:** chạy lại `install_service.bat` từ thư mục mới. `config.json` đã cài được giữ nguyên.
-- **Ghép đôi lại:** chạy `net stop OGKAgent`, xóa `config.json` trong thư mục cài (và trong thư mục nguồn nếu có), rồi chạy lại `install_service.bat`.
+- **Cập nhật code:** chạy lại `install_service.bat` từ thư mục mới. `data\config.json` đã cài được giữ nguyên.
+- **Ghép đôi lại:** chạy `net stop OGKAgent`, xóa `data\config.json` trong thư mục cài (và trong thư mục nguồn nếu có), rồi chạy lại `install_service.bat`.
 - **Gỡ:** chạy `uninstall_service.bat`. Các mục chặn cũ có thể còn trong file hosts (giữa hai dòng `OGK-AGENT BLOCK`) và cần xóa tay.
 
 ## 7. Lỗi thường gặp

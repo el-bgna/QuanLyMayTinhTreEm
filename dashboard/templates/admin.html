@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Quản trị tài khoản{% endblock %}
+{% block content %}
+<div class="card" style="max-width:720px;margin:32px auto;">
+  <form method="post" action="/logout" style="float:right;margin:0;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Đăng xuất</button>
+  </form>
+  <h2>Quản trị tài khoản phụ huynh</h2>
+  <p class="hint-text">Admin chỉ khóa hoặc mở tài khoản. Admin không xem được hồ sơ, thiết bị hay hoạt động của trẻ.</p>
+  {% for a in accounts %}
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px;">
+    <strong>{{ a.email }}</strong> <span>{{ "đang bị khóa" if a.disabled else "đang hoạt động" }}</span>
+    <form method="post" action="/admin/accounts" style="margin:0;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="email" value="{{ a.email }}">
+      <button type="submit" name="action" value="{{ 'enable' if a.disabled else 'disable' }}">{{ "Mở khóa" if a.disabled else "Khóa tài khoản" }}</button>
+      <button type="submit" name="action" value="reset_lockout">Xóa khóa tạm do sai mật khẩu</button>
+    </form>
+  </div>
+  {% else %}
+  <p>Chưa có tài khoản phụ huynh nào.</p>
+  {% endfor %}
+</div>
+{% endblock %}

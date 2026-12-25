@@ -25,6 +25,7 @@ import secure_link
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
 from tray_launcher import start_tray_watchdog
+from trusted_clock import TrustedClock
 
 try:
     import websocket
@@ -37,7 +38,8 @@ except ImportError:
     winreg = None
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
+DATA_DIR = BASE_DIR / "data"  # trình cài đặt tạo thư mục này với ACL chỉ SYSTEM/Administrators
+CONFIG_PATH = (DATA_DIR if DATA_DIR.is_dir() else BASE_DIR) / "config.json"
 DNS_BACKUP_PATH = BASE_DIR / f"dns_backup_{os.getpid()}.json"
 HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
 HOSTS_MARKER_START = "# >>> OGK-AGENT BLOCK START >>>"
@@ -115,6 +117,26 @@ def service_idle_seconds(state_ref: dict) -> float:
     return 0.0  # tray bị tắt thì vẫn tính giờ
 
 
+def console_user_is_admin() -> bool | None:
+    """Tài khoản đang dùng máy có thuộc nhóm Administrators không. None nếu không xác định được."""
+    if os.name != "nt" or not SERVICE_MODE or not console_has_user():
+        return None
+    try:
+        import win32security
+        import win32ts
+
+        token = win32ts.WTSQueryUserToken(console_session_id())
+        elevation_type = win32security.GetTokenInformation(token, win32security.TokenElevationType)
+        if elevation_type != 1:  # 1 = TokenElevationTypeDefault
+            return True  # UAC tách token: đây là tài khoản quản trị
+        admin_sid = win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid)
+        check_token = win32security.DuplicateToken(token, win32security.SecurityIdentification)
+        return bool(win32security.CheckTokenMembership(check_token, admin_sid))
+    except Exception as exc:
+        safe_log(f"[agent] Khong kiem tra duoc quyen tai khoan: {exc}")
+        return None
+
+
 def lock_screen() -> None:
     try:
         if SERVICE_MODE:
@@ -125,14 +147,23 @@ def lock_screen() -> None:
         safe_log(f"[agent] Khong khoa duoc man hinh: {exc}")
 
 
+CLOCK: TrustedClock | None = None
+
+
+def local_now() -> datetime:
+    return CLOCK.local_now() if CLOCK else datetime.now()
+
+
 def utcnow_iso() -> str:
+    if CLOCK:
+        return datetime.fromtimestamp(CLOCK.now_utc(), timezone.utc).isoformat()
     return datetime.now(timezone.utc).isoformat()
 
 
 def is_allowed_by_schedule(schedule_7x48, now_dt=None):
     if not isinstance(schedule_7x48, dict) or not schedule_7x48:
         return True
-    dt = now_dt or datetime.now()
+    dt = now_dt or local_now()
     slots = schedule_7x48.get(str(dt.weekday()))
     if not isinstance(slots, list) or len(slots) != 48:
         return True
@@ -141,7 +172,7 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
 
 
 def today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return local_now().strftime("%Y-%m-%d")
 
 
 CATEGORIZER = DomainCategorizer()
@@ -199,7 +230,7 @@ def _dns_selftest(host: str = "127.0.0.1", port: int = 53) -> bool:
     for _ in range(3):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.settimeout(1.0)
+                s.settimeout(3.0)  # proxy can toi 1.6s khi DNS phia tren cham
                 s.sendto(pkt, (host, port))
                 data, _ = s.recvfrom(512)
                 if len(data) >= 12:
@@ -735,6 +766,8 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     with cfg_lock:
                         state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
+                        if data.get("icon_visible") is True:
+                            state_ref["tray_icon"] = (int(data["session_id"]), time.monotonic())
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -853,6 +886,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     cfg.setdefault("learned_app_hashes", [])
     cfg.setdefault("last_bonus_epoch", 0)
 
+    global CLOCK
+    CLOCK = TrustedClock(cfg)
     current_day = today_str()
     fallback_used = cfg.get("used_seconds", 0) if cfg.get("usage_date") == current_day else 0
     cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, fallback_used))
@@ -1007,7 +1042,24 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
 
-    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
+    def stop_without_icon() -> None:
+        safe_log("[agent] KHONG HIEN THI DUOC BIEU TUONG: agent tu dung (khong chay an).")
+        stop_workers.set()
+        try:
+            api_request(
+                f"{server_url}/heartbeat",
+                method="POST",
+                payload={"device_id": device_id, "policy_version": int(cfg.get("policy_version", 1)),
+                         "uptime_sec": int(cfg.get("used_seconds", 0)), "agent_status": "no_icon"},
+                token=token,
+                timeout=2.5,
+            )
+        except Exception as exc:
+            safe_log(f"[agent] Khong bao duoc server: {exc}")
+        stop_event.set()
+
+    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log,
+                        TRAY_STALE_SEC, stop_without_icon)
 
     def wipe_local_data(nonce: str) -> None:
         with cfg_lock:
@@ -1046,12 +1098,16 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         "uptime_sec": used_now,
                         "agent_status": "running",
                         "is_idle": is_idle_now,
+                        "child_is_admin": console_user_is_admin(),
                     },
                     token=token,
                     timeout=2.5,
                 )
                 online = True
                 if isinstance(hb, dict):
+                    if hb.get("server_time_utc"):
+                        with cfg_lock:
+                            CLOCK.sync(str(hb["server_time_utc"]), hb.get("utc_offset_min"))
                     if hb.get("wipe_requested") and hb.get("wipe_nonce"):
                         wipe_local_data(str(hb["wipe_nonce"]))
                     if "force_locked" in hb:
@@ -1143,6 +1199,9 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             is_idle = idle_sec > IDLE_LIMIT_SEC
 
             with cfg_lock:
+                for message in CLOCK.check():
+                    safe_log(f"[agent] CANH BAO THOI GIAN: {message}")
+                    enqueue_event("clock_tamper_detected", message)
                 today_key = today_str()
                 if today_key != warned_day:
                     warned_day = today_key

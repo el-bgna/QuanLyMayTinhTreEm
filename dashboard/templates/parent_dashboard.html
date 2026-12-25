@@ -33,6 +33,8 @@
     </form>
     {% endif %}
   </div>
+  {% if d.child_is_admin %}<p class="error-text">⚠ Tài khoản Windows đang dùng máy {{ d.hostname }} có quyền Administrator. Hãy chuyển tài khoản của trẻ sang tài khoản thường, nếu không bé có thể tắt agent.</p>{% endif %}
+  {% if d.stopped_no_icon %}<p class="error-text">⚠ Agent trên máy {{ d.hostname }} đã tự dừng vì không hiển thị được biểu tượng. Máy này hiện không được áp dụng quy tắc.</p>{% endif %}
   {% endfor %}
   {% endif %}
 

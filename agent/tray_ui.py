@@ -32,7 +32,7 @@ def format_hms(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{r:02d}"
 
 
-def report_activity_loop():
+def report_activity_loop(icon_is_visible):
     """Gui thoi gian khong thao tac cho agent (service khong tu do duoc)."""
     import ctypes
 
@@ -48,7 +48,7 @@ def report_activity_loop():
             idle = ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
             req = urllib.request.Request(
                 f"{LOCAL_AGENT_API}/user-activity",
-                data=json.dumps({"idle_sec": idle, "session_id": sid.value}).encode("utf-8"),
+                data=json.dumps({"idle_sec": idle, "session_id": sid.value, "icon_visible": icon_is_visible()}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(req, timeout=2).close()
@@ -88,6 +88,9 @@ class ChildTrayApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.device_id)
+
+    def icon_is_visible(self) -> bool:
+        return bool(self.icon is not None and self.icon.visible)
 
     def create_icon_image(self, color="#22c55e"):
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -682,7 +685,7 @@ class ChildTrayApp:
     def run(self):
         t = threading.Thread(target=self.fetch_local_status, daemon=True)
         t.start()
-        threading.Thread(target=report_activity_loop, daemon=True).start()
+        threading.Thread(target=report_activity_loop, args=(self.icon_is_visible,), daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem(

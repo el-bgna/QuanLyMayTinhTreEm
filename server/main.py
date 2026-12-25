@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
-from server import access, audit, models, tokens
+from server import access, audit, crypto, models, tokens
 from server.database import Base, SessionLocal, engine
 from server.rate_limit import RateLimiter
 
@@ -36,6 +36,7 @@ def _ensure_sqlite_columns() -> None:
             "refresh_expires_at": "ALTER TABLE devices ADD COLUMN refresh_expires_at DATETIME",
             "revoked_at": "ALTER TABLE devices ADD COLUMN revoked_at DATETIME",
             "policy_key": "ALTER TABLE devices ADD COLUMN policy_key VARCHAR(64)",
+            "child_is_admin": "ALTER TABLE devices ADD COLUMN child_is_admin BOOLEAN",
             "force_locked": "ALTER TABLE devices ADD COLUMN force_locked BOOLEAN DEFAULT 0 NOT NULL",
             "bonus_until": "ALTER TABLE devices ADD COLUMN bonus_until DATETIME",
         }
@@ -51,6 +52,7 @@ def _ensure_sqlite_columns() -> None:
 
 
 _ensure_sqlite_columns()
+crypto.encrypt_existing_rows(engine, Base.metadata)
 audit.install_audit_guards(engine)
 
 app = FastAPI(
@@ -82,6 +84,7 @@ ALLOWED_EVENT_TYPES = {
     "policy_tamper_rejected",
     "policy_rollback_rejected",
     "command_acked",
+    "clock_tamper_detected",
 }
 EVENT_TYPE_ALIAS = {
     "app_blocked": "blocked_app",
@@ -390,6 +393,14 @@ def sanitize_event(raw_type: str, raw_target: str | None) -> tuple[str, str]:
     return ev_type, subj
 
 
+def local_utc_offset_min() -> int:
+    """Mui gio ap dung cho lich va han muc: cua may server, tru khi dat OGK_TZ_OFFSET_MIN."""
+    configured = os.getenv("OGK_TZ_OFFSET_MIN", "").strip()
+    if configured:
+        return int(configured)
+    return int(datetime.now().astimezone().utcoffset().total_seconds() // 60)
+
+
 def purge_expired_events(db: Session) -> int:
     cutoff = utcnow() - timedelta(days=RETENTION_DAYS)
     deleted = (
@@ -397,6 +408,13 @@ def purge_expired_events(db: Session) -> int:
         .filter(models.EventLog.occurred_at < cutoff)
         .delete(synchronize_session=False)
     )
+    old_requests = (
+        db.query(models.AccessRequest)
+        .filter(models.AccessRequest.created_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    if old_requests:
+        db.commit()
     if deleted:
         audit.write_audit(
             db, audit.SYSTEM_ACTOR, "purge_events_90d", "event_logs", audit.SYSTEM_IP,
@@ -447,6 +465,21 @@ def seed_initial_data():
     threading.Thread(target=_retention_worker, daemon=True).start()
 
 
+class AdminAuditRequest(BaseModel):
+    account: str
+    action: str
+
+
+@app.post("/audit/admin", status_code=201, dependencies=[Depends(require_dashboard)])
+def audit_admin_action(payload: AdminAuditRequest, request: Request, db: Session = Depends(get_db)):
+    actor, client_ip = audit.resolve_identity(request)
+    new_values = {"enable": "Mở khóa tài khoản", "disable": "Khóa tài khoản", "reset_lockout": "Xóa khóa tạm"}
+    if payload.action not in new_values:
+        raise HTTPException(status_code=422, detail="Thao tác không hợp lệ")
+    audit.write_audit(db, actor, "admin_account", f"account:{payload.account}", client_ip, "Trạng thái trước đó", new_values[payload.action])
+    return {"ok": True}
+
+
 class CreateEnrollCodeRequest(BaseModel):
     child_id: int = 1
 
@@ -464,6 +497,7 @@ class HeartbeatRequest(BaseModel):
     uptime_sec: int = 0
     agent_status: str = "running"
     is_idle: bool = False
+    child_is_admin: bool | None = None
 
 
 class WipeAckRequest(BaseModel):
@@ -1029,6 +1063,8 @@ def device_heartbeat(
     device.uptime_sec = payload.uptime_sec
     device.agent_status = "paused" if payload.is_idle else payload.agent_status
     device.current_policy_version = payload.policy_version
+    if payload.child_is_admin is not None:
+        device.child_is_admin = payload.child_is_admin
 
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
     if policy:
@@ -1047,6 +1083,7 @@ def device_heartbeat(
     return {
         "device_id": device.id,
         "server_time_utc": now.isoformat(),
+        "utc_offset_min": local_utc_offset_min(),
         "latest_policy_version": latest_policy_version,
         "need_sync": payload.policy_version < latest_policy_version,
         "is_idle": payload.is_idle,
@@ -1262,6 +1299,8 @@ def list_devices(request: Request, db: Session = Depends(get_db)):
             "current_policy_version": d.current_policy_version,
             "agent_status": d.agent_status if is_device_recently_seen(d, now) else "offline",
             "is_online": is_device_recently_seen(d, now),
+            "child_is_admin": bool(d.child_is_admin),
+            "stopped_no_icon": d.agent_status == "no_icon",
             "uptime_sec": d.uptime_sec,
             "force_locked": bool(d.force_locked),
             "bonus_until": d.bonus_until.isoformat() if d.bonus_until else None,

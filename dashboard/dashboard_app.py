@@ -11,18 +11,21 @@ from urllib.parse import quote
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
+from cryptography.exceptions import InvalidTag
 from fastapi import Body, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
 
+from dashboard.admin_store import load_admins
 from dashboard.security import SESSION_SEC, login_guard, login_ip_limiter, signup_ip_limiter
+from server import crypto
 from server.dashboard_key import load_dashboard_key
 from server.tls_setup import CERT_PATH, client_context
 
 BASE_DIR = Path(__file__).resolve().parent
-AUTH_STORE_PATH = BASE_DIR / "auth_store.json"
+AUTH_STORE_PATH = Path(os.getenv("OGK_AUTH_STORE") or BASE_DIR / "auth_store.json")
 SERVER_URL = os.getenv("OGK_SERVER_URL", "https://127.0.0.1:8000")
 COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "true").lower() == "true"
 
@@ -51,13 +54,22 @@ def save_auth_store(users: dict[str, dict[str, Any]], sessions: dict[str, dict[s
         "users": users,
         "sessions": sessions,
     }
-    AUTH_STORE_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    AUTH_STORE_PATH.write_text(crypto.encrypt(json.dumps(payload, ensure_ascii=False), "auth_store"), encoding="utf-8")
 
 
 def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     if AUTH_STORE_PATH.exists():
+        stored = AUTH_STORE_PATH.read_text(encoding="utf-8")
+        # Giải mã nằm ngoài try: sai khóa thì phải báo lỗi, không được coi như file rỗng rồi ghi đè
         try:
-            raw = json.loads(AUTH_STORE_PATH.read_text(encoding="utf-8"))
+            plain = crypto.decrypt(stored, "auth_store")
+        except InvalidTag:
+            raise RuntimeError(
+                f"Không giải mã được {AUTH_STORE_PATH}: file được mã hóa bằng khóa khác. "
+                "Hãy đổi tên file này rồi đăng ký lại tài khoản."
+            ) from None
+        try:
+            raw = json.loads(plain)
             users_raw = raw.get("users") if isinstance(raw, dict) else None
             sessions_raw = raw.get("sessions") if isinstance(raw, dict) else None
             if isinstance(users_raw, dict):
@@ -88,7 +100,8 @@ def render_page(
     status_code: int = 200,
 ) -> HTMLResponse:
     record = get_session_record(request)
-    if record:
+    # Trang đăng nhập/đăng ký luôn cần cookie CSRF riêng, kể cả khi trình duyệt còn phiên cũ
+    if record and template_name not in ("login.html", "signup.html"):
         context["csrf_token"] = record["csrf"]
         return templates.TemplateResponse(request, template_name, context=context, status_code=status_code)
     pre_token = request.cookies.get("ogk_precsrf") or secrets.token_urlsafe(24)
@@ -153,6 +166,13 @@ def get_current_user(request: Request) -> dict[str, Any] | None:
     if not rec:
         return None
     return USERS.get(rec["email"])
+
+
+def get_admin_email(request: Request) -> str | None:
+    rec = get_session_record(request)
+    if not rec or rec["email"] not in load_admins():
+        return None
+    return rec["email"]
 
 
 def get_client_ip(request: Request) -> str:
@@ -632,7 +652,7 @@ def signup(
     if not client_allowed:
         return render_page(request, "signup.html", {"user": None, "error": "Bạn thử quá nhiều lần. Vui lòng đợi rồi thử lại."}, status_code=429)
     clean_email = email.strip().lower()
-    if clean_email in USERS:
+    if clean_email in USERS or clean_email in load_admins():
         return render_page(
             request,
             "signup.html",
@@ -728,13 +748,14 @@ def login(request: Request, email: str = Form(...), password: str = Form(...), c
     wait_sec = login_guard.locked_seconds(clean_email)
     if wait_sec > 0:
         return render_page(request, "login.html", {"user": None, "error": f"Tài khoản tạm khóa. Thử lại sau {wait_sec // 60 + 1} phút."}, status_code=429)
-    user = USERS.get(clean_email)
-    valid: bool = bool(user) and verify_password(password, user.get("password_hash", ""))
+    admin_hash = load_admins().get(clean_email)
+    user = {"password_hash": admin_hash} if admin_hash else USERS.get(clean_email)
+    valid: bool = bool(user) and not user.get("disabled") and verify_password(password, user.get("password_hash", ""))
     if not valid:
         login_guard.record_failure(clean_email)
         return render_page(request, "login.html", {"user": None, "error": "Email hoặc mật khẩu không đúng."}, status_code=401)
     login_guard.record_success(clean_email)
-    return start_session(clean_email)
+    return start_session(clean_email, "/admin" if admin_hash else "/dashboard")
 
 
 @app.post("/logout")
@@ -748,6 +769,47 @@ def logout(request: Request, csrf_token: str = Form("")):
     resp = RedirectResponse("/login", status_code=302)
     resp.delete_cookie("ogk_dash_session")
     return resp
+
+
+@app.on_event("startup")
+def encrypt_legacy_auth_store() -> None:
+    """Mã hóa file tài khoản cũ còn dạng rõ. Chỉ chạy khi dashboard thật sự khởi động."""
+    legacy: bool = AUTH_STORE_PATH.exists() and not AUTH_STORE_PATH.read_text(encoding="utf-8").startswith(crypto.PREFIX)
+    if legacy and USERS:
+        save_auth_store(USERS, SESSIONS)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page(request: Request):
+    if not get_admin_email(request):
+        raise HTTPException(status_code=403, detail="Chỉ dành cho admin.")
+    accounts = [{"email": email, "disabled": bool(u.get("disabled"))} for email, u in sorted(USERS.items())]
+    return render_page(request, "admin.html", {"user": None, "accounts": accounts})
+
+
+@app.post("/admin/accounts")
+def admin_accounts(request: Request, email: str = Form(...), action: str = Form(...), csrf_token: str = Form("")):
+    admin_email = get_admin_email(request)
+    if not admin_email:
+        raise HTTPException(status_code=403, detail="Chỉ dành cho admin.")
+    verify_form_csrf(request, csrf_token)
+    account = USERS.get(email)
+    if account is None or action not in ("enable", "disable", "reset_lockout"):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản hoặc thao tác.")
+    if action == "reset_lockout":
+        login_guard.record_success(email)
+    else:
+        account["disabled"] = action == "disable"
+        if account["disabled"]:
+            for token in [t for t, rec in SESSIONS.items() if rec["email"] == email]:
+                SESSIONS.pop(token, None)
+        save_auth_store(USERS, SESSIONS)
+    try:
+        with server_client(request, admin_email) as client:
+            client.post("/audit/admin", headers=server_headers(request, admin_email), json={"account": email, "action": action})
+    except httpx.HTTPError:
+        pass
+    return RedirectResponse("/admin", status_code=303)
 
 
 @app.get("/api/usage-status")

@@ -8,6 +8,7 @@ import time
 
 BASE_DIR = Path(__file__).resolve().parent
 TRAY_SCRIPT = BASE_DIR / "tray_ui.py"
+MAX_FAILED_LAUNCHES = 5  # khoảng 5 phút mở lại liên tục mà biểu tượng không hiện
 
 
 def find_pythonw() -> str:
@@ -43,26 +44,35 @@ def launch_tray(service_mode: bool, session_id: int | None) -> None:
 
 
 def start_tray_watchdog(state_ref: dict, stop_event: threading.Event, service_mode: bool,
-                        get_session_id, has_user, log, stale_sec: float = 10) -> None:
-    """Tray gui /user-activity moi 3 giay; khong thay tin hieu thi mo tray."""
+                        get_session_id, has_user, log, stale_sec: float = 10, on_unavailable=None) -> None:
+    """Tray bao /user-activity moi 3 giay; khong thay bieu tuong thi mo tray.
+
+    Mo MAX_FAILED_LAUNCHES lan lien tiep ma bieu tuong van khong hien thi goi on_unavailable.
+    """
     if os.name != "nt":
         return
 
     def _worker() -> None:
         delay = 10.0
+        failed = 0
         stop_event.wait(8)  # cho tray dang chay (neu co) kip bao ve
         while not stop_event.is_set():
             try:
                 session_id = get_session_id() if service_mode else None
-                report = state_ref.get("tray_idle")
+                report = state_ref.get("tray_icon")
                 alive = bool(
                     report
-                    and time.monotonic() - report[2] <= stale_sec
-                    and (session_id is None or report[1] == session_id)
+                    and time.monotonic() - report[1] <= stale_sec
+                    and (session_id is None or report[0] == session_id)
                 )
                 if alive:
                     delay = 10.0
+                    failed = 0
                 elif not service_mode or has_user():
+                    if failed >= MAX_FAILED_LAUNCHES and on_unavailable is not None:
+                        on_unavailable()
+                        return
+                    failed += 1
                     log("[agent] Tray chua chay, dang mo tray_ui.py")
                     launch_tray(service_mode, session_id)
                     stop_event.wait(delay)
@@ -70,6 +80,9 @@ def start_tray_watchdog(state_ref: dict, stop_event: threading.Event, service_mo
                     continue
             except Exception as exc:
                 log(f"[agent] Khong mo duoc tray: {exc}")
+                if failed >= MAX_FAILED_LAUNCHES and on_unavailable is not None:
+                    on_unavailable()
+                    return
                 stop_event.wait(delay)
                 delay = min(delay * 2, 300.0)
                 continue

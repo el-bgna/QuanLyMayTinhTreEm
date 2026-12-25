@@ -30,6 +30,7 @@ ACTION_LABELS = {
     "create_enroll_code": "Tạo mã ghép đôi",
     "enroll_device": "Ghép đôi thiết bị mới",
     "revoke_device": "Gỡ thiết bị (thu hồi token)",
+    "admin_account": "Admin thay đổi tài khoản",
     "register_parent": "Đăng ký tài khoản phụ huynh",
     "link_request": "Phụ huynh khác xin liên kết",
     "link_approved": "Đồng ý liên kết phụ huynh",

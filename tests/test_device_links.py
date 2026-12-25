@@ -1,3 +1,4 @@
+import base64
 import os
 from pathlib import Path
 import sys
@@ -5,6 +6,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ.setdefault("OGK_DATA_KEY", base64.b64encode(os.urandom(32)).decode())
 WORK = Path(tempfile.mkdtemp())
 os.environ["OGK_DB_URL"] = f"sqlite:///{(WORK / 'test.db').as_posix()}"
 

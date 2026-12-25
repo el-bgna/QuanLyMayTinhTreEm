@@ -8,10 +8,18 @@ set "SRC=%~dp0"
 set "DST=%ProgramFiles%\OGK\agent"
 
 sc query OGKAgent >nul 2>&1 && (net stop OGKAgent >nul 2>&1)
+rem Tat bieu tuong cua ban cu, neu khong ban moi khong mo duoc va agent tuong la mat bieu tuong
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | Where-Object { $_.CommandLine -like '*tray_ui.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
 rem Chep vao Program Files de tai khoan tre khong sua duoc code chay quyen SYSTEM
-robocopy "%SRC%." "%DST%" /E /XD __pycache__ /XF config.json dns_backup_*.json agent.log >nul
+robocopy "%SRC%." "%DST%" /E /XD __pycache__ /XD data /XF config.json dns_backup_*.json agent.log >nul
 if %errorlevel% geq 8 goto :fail
-if not exist "%DST%\config.json" if exist "%SRC%config.json" copy "%SRC%config.json" "%DST%\" >nul
+rem ACL: chi SYSTEM va Administrators duoc ghi; thu muc data (token) thi tai khoan thuong khong doc duoc
+if not exist "%DST%\data" mkdir "%DST%\data"
+if exist "%DST%\config.json" move /y "%DST%\config.json" "%DST%\data\config.json" >nul
+if not exist "%DST%\data\config.json" if exist "%SRC%config.json" copy "%SRC%config.json" "%DST%\data\" >nul
+icacls "%DST%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" >nul || goto :fail
+icacls "%DST%\*" /reset /t /c /q >nul || goto :fail
+icacls "%DST%\data" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" >nul || goto :fail
 cd /d "%DST%"
 
 if not exist server_cert.pem (
@@ -20,7 +28,9 @@ if not exist server_cert.pem (
 )
 
 set "PY="
-for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
+rem Uu tien Python cai cho moi user: tai khoan thuong cua tre moi chay duoc tray
+for /d %%d in ("%ProgramFiles%\Python3*") do if exist "%%d\python.exe" set "PY=%%d\python.exe"
+if not defined PY for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
 if not defined PY for /f "delims=" %%i in ('python -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
 if not defined PY (
     echo Khong tim thay Python. Hay cai Python 3.10+ tu python.org, chon "Install for all users".
@@ -30,8 +40,8 @@ for %%i in ("%PY%") do set "PYW=%%~dpipythonw.exe"
 
 "%PY%" -m pip install -r requirements.txt || goto :fail
 
-findstr /c:"refresh_token" config.json >nul 2>&1 && goto :install
-if exist config.json del config.json
+findstr /c:"refresh_token" data\config.json >nul 2>&1 && goto :install
+if exist data\config.json del data\config.json
 set /p "SERVER_URL=Dia chi server (vd https://192.168.56.1:8000): "
 set /p "ENROLL_CODE=Ma ghep doi 8 ky tu: "
 "%PY%" agent.py --server %SERVER_URL% --enroll-code %ENROLL_CODE% --enroll-only || goto :fail
@@ -44,6 +54,9 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_S
 net start OGKAgent || goto :fail
 echo.
 echo Da cai xong. Tray se hien sau khoang 10 giay. Log: %DST%\agent.log
+echo.
+echo [!] Tai khoan cua tre KHONG duoc nam trong danh sach Administrators duoi day:
+powershell -NoProfile -Command "Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object { '    ' + $_.Name }"
 pause
 exit /b 0
 
