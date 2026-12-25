@@ -25,7 +25,14 @@
   {% if devices %}
   <p class="hint-text" style="margin-bottom:4px;">Thiết bị đang quản lý (bấm để chuyển, đưa ID cho phụ huynh còn lại):</p>
   {% for d in devices %}
-  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}</div>
+  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}
+    {% if d.child_id in owner_child_ids %}
+    <form method="post" action="/devices/{{ d.device_id }}/revoke" style="display:inline;margin-left:8px;" onsubmit="return confirm('Gỡ thiết bị này? Máy sẽ phải ghép đôi lại.');">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <button type="submit">Gỡ thiết bị</button>
+    </form>
+    {% endif %}
+  </div>
   {% endfor %}
   {% endif %}
 

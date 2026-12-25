@@ -13,7 +13,7 @@ Agent chạy dưới dạng Windows Service tên `OGKAgent`: chặn web và ứn
 
 1. Chép thư mục `agent` sang máy trẻ.
 2. Chạy `install_service.bat` và chấp nhận quyền Admin.
-3. Nhập địa chỉ server (ví dụ `http://192.168.1.10:8000`) và mã ghép đôi. Bước này được bỏ qua nếu đã có `config.json`.
+3. Nhập địa chỉ server (ví dụ `https://192.168.56.1:8000`) và mã ghép đôi. Trước đó phải chạy `start_server.bat` trên máy server một lần để có `server_cert.pem` trong thư mục `agent`.
 4. Đăng xuất rồi đăng nhập lại để tray tự chạy.
 
 Chương trình được cài vào `C:\Program Files\OGK\agent`.

@@ -17,11 +17,11 @@ import sys
 import threading
 import time
 import urllib.error
-from urllib.parse import urlencode
 import urllib.request
 import uuid
 
 from app_blocker import AppBlocker
+import secure_link
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
 from tray_launcher import start_tray_watchdog
@@ -322,11 +322,22 @@ def api_request(url: str, method: str = "GET", payload: dict | None = None, toke
     req.add_header("Accept", "application/json")
     if payload is not None:
         req.add_header("Content-Type", "application/json")
-    if token:
-        req.add_header("Authorization", f"Bearer {token.strip()}")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    session = token if isinstance(token, secure_link.DeviceSession) else None
+    bearer = session.access() if session else token
+    if bearer:
+        req.add_header("Authorization", f"Bearer {bearer.strip()}")
+    try:
+        with secure_link.open_url(req, timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        can_retry: bool = session is not None and exc.code == 401
+        if not can_retry:
+            raise
+        session.refresh(bearer)
+        req.add_header("Authorization", f"Bearer {session.access()}")
+        with secure_link.open_url(req, timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    return json.loads(raw) if raw else {}
 
 
 def enroll_device(server_url: str, enroll_code: str) -> dict:
@@ -375,7 +386,8 @@ def verify_and_accept_policy(policy: dict, device_id: str, current_version: int,
 class AgentWSClient:
     def __init__(self, server_url: str, device_id: str, token: str, on_cmd):
         ws_base = server_url.replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
-        self.url = f"{ws_base}/ws/agent/{device_id}?{urlencode({'token': token})}"
+        self.url = f"{ws_base}/ws/agent/{device_id}"
+        self.session = token
         self.device_id = device_id
         self.on_cmd = on_cmd
         self._stop = threading.Event()
@@ -411,9 +423,10 @@ class AgentWSClient:
         delay = 1.0
         while not self._stop.is_set():
             try:
-                ws = websocket.WebSocketApp(self.url, on_message=self._on_message)
+                headers = [f"Authorization: Bearer {self.session.access()}"]
+                ws = websocket.WebSocketApp(self.url, header=headers, on_message=self._on_message)
                 self._ws = ws
-                ws.run_forever(ping_interval=15, ping_timeout=10)
+                ws.run_forever(ping_interval=15, ping_timeout=10, sslopt={"context": secure_link.ssl_context()})
             except Exception:
                 pass
             finally:
@@ -623,9 +636,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             dom_reasons = pol_obj.get("domain_reasons")
                         payload = {
                             "ok": True,
-                            "serverUrl": str(cfg.get("server_url") or server_url).rstrip("/"),
                             "deviceId": str(cfg.get("device_id") or device_id),
-                            "deviceToken": str(cfg.get("device_token") or token),
                             "enabled": True,
                             "blockedDomains": list(pol_obj.get("blocked_domains") or []) + category_blocked_domains(
                                 bool(pol_obj.get("category_block_enabled", True))
@@ -727,6 +738,24 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     self.send_response(204)
                     self.end_headers()
                     return
+                if self.path == "/extension-event":
+                    from_extension: bool = self.headers.get("Origin", "").startswith("chrome-extension://")
+                    if not from_extension:
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    length = min(int(self.headers.get("Content-Length", 0)), 4096)
+                    data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    kind = str(data.get("event_type") or "")
+                    target = _normalize_domain(str(data.get("target") or ""))[:120]
+                    accepted: bool = kind in ("domain_query", "blocked_domain") and bool(target)
+                    if accepted:
+                        detail = {"source": "browser_extension", "duration_sec": 0}
+                        with cfg_lock:
+                            enqueue_event_fn(kind, target, detail=detail)
+                    self.send_response(204 if accepted else 400)
+                    self.end_headers()
+                    return
                 if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -779,15 +808,19 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     atexit.register(restore_system_dns)
 
     cfg = load_config()
-    server_url = (args.server or cfg.get("server_url") or "http://127.0.0.1:8000").rstrip("/")
+    server_url = (args.server or cfg.get("server_url") or "https://127.0.0.1:8000").rstrip("/")
+    secure_link.require_https(server_url)
 
-    if args.enroll_code or not cfg.get("device_token"):
+    if args.enroll_code or not cfg.get("refresh_token"):
         code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
         res = enroll_device(server_url, code)
         cfg = {
             "server_url": server_url,
             "device_id": res["device_id"],
-            "device_token": res["device_token"],
+            "access_token": res["access_token"],
+            "refresh_token": res["refresh_token"],
+            "access_expires_at": time.time() + float(res["expires_in"]),
+            "policy_key": res["policy_key"],
             "child_name": res.get("child_name", ""),
             "policy_version": res.get("policy_version", 1),
             "policy": {"daily_limit_minutes": 120, "blocked_domains": [], "blocked_apps": [], "safesearch_enabled": True},
@@ -825,7 +858,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, fallback_used))
     cfg["usage_date"] = current_day
     device_id = cfg["device_id"]
-    token = cfg["device_token"]
+    token = secure_link.DeviceSession(server_url, device_id, cfg, save_config)
 
     if args.request_time > 0:
         send_access_request(server_url, device_id, token, "extend_time", f"+{args.request_time}m", args.reason)
@@ -1053,7 +1086,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     state_ref["last_summary_mono"] = time.monotonic()
                     state_ref["remote_summary"] = remote_summary
                 if isinstance(fetched_policy, dict):
-                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, token)
+                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, str(cfg.get("policy_key") or ""))
                     if ok_pol:
                         cfg["policy"] = fetched_policy
                         cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))

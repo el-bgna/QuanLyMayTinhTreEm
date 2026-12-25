@@ -37,7 +37,7 @@ def run() -> None:
         code = client.post("/enroll-codes", json={"child_id": child_id}, headers=HEADERS).json()["enroll_code"]
         device = client.post("/enroll", json={"enroll_code": code, "hostname": "vm"}).json()
         device_id = device["device_id"]
-        auth = {"Authorization": "Bearer " + device["device_token"]}
+        auth = {"Authorization": "Bearer " + device["access_token"]}
         client.put(f"/policy/{device_id}", json={"daily_limit_minutes": 90, "quota_weekday": 90, "quota_weekend": 90}, headers=HEADERS)
         client.post(f"/commands/{device_id}", json={"action": "lock_now"}, headers=HEADERS)
         request_id = client.post("/requests", json={"device_id": device_id, "request_type": "extend_time", "target": "+15m"}, headers=auth).json()["id"]

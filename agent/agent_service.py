@@ -39,7 +39,7 @@ class OGKAgentService(win32serviceutil.ServiceFramework):
         try:
             import agent
 
-            if not agent.load_config().get("device_token"):
+            if not agent.load_config().get("refresh_token"):
                 raise RuntimeError("Chua ghep doi: chay install_service.bat de tao config.json")
             agent.SERVICE_MODE = True
             agent.main(["--interval", "3", "--capture-dns", "--no-popup"], self.stop_event)

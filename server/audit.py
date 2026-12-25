@@ -29,6 +29,7 @@ ACTION_LABELS = {
     "agent_wipe_acked": "Máy của bé đã xóa dữ liệu",
     "create_enroll_code": "Tạo mã ghép đôi",
     "enroll_device": "Ghép đôi thiết bị mới",
+    "revoke_device": "Gỡ thiết bị (thu hồi token)",
     "register_parent": "Đăng ký tài khoản phụ huynh",
     "link_request": "Phụ huynh khác xin liên kết",
     "link_approved": "Đồng ý liên kết phụ huynh",

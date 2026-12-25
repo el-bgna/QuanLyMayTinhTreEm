@@ -19,11 +19,12 @@ import httpx
 
 from dashboard.security import SESSION_SEC, login_guard, login_ip_limiter, signup_ip_limiter
 from server.dashboard_key import load_dashboard_key
+from server.tls_setup import CERT_PATH, client_context
 
 BASE_DIR = Path(__file__).resolve().parent
 AUTH_STORE_PATH = BASE_DIR / "auth_store.json"
-SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8000")
-COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "false").lower() == "true"
+SERVER_URL = os.getenv("OGK_SERVER_URL", "https://127.0.0.1:8000")
+COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "true").lower() == "true"
 
 app = FastAPI(title="Đồng hành cùng con — Dashboard")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -143,7 +144,8 @@ def verify_pre_csrf(request: Request, csrf_token: str) -> None:
 
 
 def server_client(request: Request | None, email: str) -> httpx.Client:
-    return httpx.Client(base_url=SERVER_URL, timeout=5.0, headers=server_headers(request, email))
+    verify = client_context() if SERVER_URL.startswith("https://") and CERT_PATH.exists() else True
+    return httpx.Client(base_url=SERVER_URL, timeout=5.0, headers=server_headers(request, email), verify=verify)
 
 
 def get_current_user(request: Request) -> dict[str, Any] | None:
@@ -580,6 +582,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     return {
         "child": child,
         "devices": devices,
+        "owner_child_ids": [c.get("child_id") for c in children if c.get("is_owner")],
         "links": links,
         "total_minutes": total_sec // 60,
         "used_seconds": total_sec,
@@ -882,6 +885,20 @@ def save_block_list(request: Request, payload: dict = Body(...)):
         detail = "Server chưa có chức năng này, hãy khởi động lại Server." if r.status_code == 404 else f"Server từ chối (mã {r.status_code})."
         raise HTTPException(status_code=502, detail=detail)
     return r.json()
+
+
+@app.post("/devices/{device_id}/revoke")
+def revoke_device(device_id: str, request: Request, csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    with server_client(request, user["email"]) as client:
+        response = client.post(f"/devices/{device_id}/revoke")
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail="Không gỡ được thiết bị.")
+    SELECTED_DEVICE.pop(user["email"], None)
+    return RedirectResponse("/dashboard", status_code=302)
 
 
 @app.post("/category-block")

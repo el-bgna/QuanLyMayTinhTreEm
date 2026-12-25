@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
-from server import access, audit, models
+from server import access, audit, models, tokens
 from server.database import Base, SessionLocal, engine
 from server.rate_limit import RateLimiter
 
@@ -30,6 +30,12 @@ def _ensure_sqlite_columns() -> None:
         existing = {col["name"] for col in inspector.get_columns("devices")}
         migrations = {
             "wipe_pending_nonce": "ALTER TABLE devices ADD COLUMN wipe_pending_nonce VARCHAR(64)",
+            "access_expires_at": "ALTER TABLE devices ADD COLUMN access_expires_at DATETIME",
+            "refresh_hash": "ALTER TABLE devices ADD COLUMN refresh_hash VARCHAR(64)",
+            "prev_refresh_hash": "ALTER TABLE devices ADD COLUMN prev_refresh_hash VARCHAR(64)",
+            "refresh_expires_at": "ALTER TABLE devices ADD COLUMN refresh_expires_at DATETIME",
+            "revoked_at": "ALTER TABLE devices ADD COLUMN revoked_at DATETIME",
+            "policy_key": "ALTER TABLE devices ADD COLUMN policy_key VARCHAR(64)",
             "force_locked": "ALTER TABLE devices ADD COLUMN force_locked BOOLEAN DEFAULT 0 NOT NULL",
             "bonus_until": "ALTER TABLE devices ADD COLUMN bonus_until DATETIME",
         }
@@ -179,13 +185,7 @@ def get_db():
 
 
 def verify_device_token_str(db: Session, device_id: str, token: str | None) -> models.Device:
-    device = db.query(models.Device).filter(models.Device.id == device_id).first()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
-    clean = (token or "").strip()
-    if not clean or not hmac.compare_digest(device.device_token or "", clean):
-        raise HTTPException(status_code=401, detail="Invalid device token")
-    return device
+    return tokens.verify_access(db, device_id, token)
 
 
 def verify_device_token(
@@ -280,6 +280,15 @@ class AgentWSManager:
             except Exception:
                 break
 
+    async def close(self, device_id: str) -> None:
+        socket_ref = self._sockets.pop(device_id, None)
+        if socket_ref is None:
+            return
+        try:
+            await socket_ref.close(code=4401)
+        except Exception:
+            pass
+
     def disconnect(self, device_id: str, ws: WebSocket | None = None) -> None:
         with self._lock:
             cur = self._sockets.get(device_id)
@@ -330,6 +339,7 @@ class AgentWSManager:
 
 ws_manager = AgentWSManager()
 enroll_limiter = RateLimiter(10, 600)
+refresh_limiter = RateLimiter(30, 60)
 
 
 def to_registrable_domain(raw: str) -> str:
@@ -499,6 +509,11 @@ class BlockListRequest(BaseModel):
     blocked_apps: list[str] = []
     domain_reasons: dict[str, str] = {}
     app_reasons: dict[str, str] = {}
+
+
+class RefreshRequest(BaseModel):
+    device_id: str
+    refresh_token: str
 
 
 class CategoryBlockRequest(BaseModel):
@@ -739,7 +754,9 @@ def get_child_summary(
 
 @app.websocket("/ws/agent/{device_id}")
 async def ws_agent_endpoint(websocket: WebSocket, device_id: str):
-    token = websocket.query_params.get("token", "")
+    scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        token = ""
     db = SessionLocal()
     try:
         device = verify_device_token_str(db, device_id, token)
@@ -934,7 +951,6 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
         raise HTTPException(status_code=400, detail="Enroll code expired")
 
     device_id = f"dev_{uuid.uuid4().hex[:12]}"
-    device_token = f"tok_{secrets.token_urlsafe(24)}"
     init_sig = sign_policy_payload(device_id, 1, 120, [])
 
     device = models.Device(
@@ -943,7 +959,7 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
         hostname=payload.hostname,
         os_version=payload.os_version,
         agent_version=payload.agent_version,
-        device_token=device_token,
+        policy_key=secrets.token_hex(32),
         current_policy_version=1,
         agent_status="online",
         last_seen=now,
@@ -960,6 +976,7 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
     )
     code_row.used = True
 
+    token_pair = tokens.issue_pair(device)
     db.add(device)
     db.add(policy)
     audit.write_audit(db, device_id, "enroll_device", device_id, _extract_client_ip(request), "Chưa ghép đôi", f"Đã ghép đôi máy {payload.hostname}")
@@ -968,10 +985,36 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
     child = db.query(models.Child).filter(models.Child.id == code_row.child_id).first()
     return {
         "device_id": device.id,
-        "device_token": device.device_token,
+        **token_pair,
+        "policy_key": device.policy_key,
         "child_name": child.name if child else "",
         "policy_version": policy.policy_version,
     }
+
+
+@app.post("/token/refresh")
+def refresh_device_token(payload: RefreshRequest, request: Request, db: Session = Depends(get_db)):
+    allowed: bool = refresh_limiter.allow(_extract_client_ip(request))
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many attempts")
+    return tokens.rotate(db, payload.device_id, payload.refresh_token)
+
+
+@app.post("/devices/{device_id}/revoke", dependencies=[Depends(require_dashboard)])
+async def revoke_device(device_id: str, request: Request, db: Session = Depends(get_db)):
+    parent = access.current_parent(request, db)
+    device = access.owned_device(db, parent, device_id)
+    access.primary_child(db, parent, device.child_id)
+    device.revoked_at = utcnow()
+    device.device_token = "revoked_" + secrets.token_hex(16)
+    device.refresh_hash = None
+    device.prev_refresh_hash = None
+    device.agent_status = "offline"
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, "revoke_device", device_id, client_ip, f"Máy {device.hostname} đang ghép đôi", "Đã gỡ, token bị thu hồi")
+    db.commit()
+    await ws_manager.close(device_id)
+    return {"ok": True}
 
 
 @app.post("/heartbeat")
@@ -1118,7 +1161,7 @@ def get_policy(
     # Ký toàn bộ chính sách bằng token riêng của từng thiết bị
     device = db.query(models.Device).filter(models.Device.id == device_id).first()
     raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    body["signature"] = hmac.new(device.device_token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    body["signature"] = hmac.new((device.policy_key or "").encode("utf-8"), raw, hashlib.sha256).hexdigest()
     return body
 
 
@@ -1521,7 +1564,7 @@ def create_device_link(payload: DeviceLinkCreate, request: Request, db: Session 
         raise HTTPException(status_code=403, detail="Forbidden")
     email = payload.parent_email.strip().lower()
     access.require_actor(request, email)
-    device = db.query(models.Device).filter(models.Device.id == payload.device_id.strip().lower()).first()
+    device = db.query(models.Device).filter(models.Device.id == payload.device_id.strip().lower(), models.Device.revoked_at.is_(None)).first()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
     parent = find_parent(db, email)

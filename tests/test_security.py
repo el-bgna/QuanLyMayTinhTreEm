@@ -37,7 +37,7 @@ def make_family(client: TestClient, email: str) -> tuple[int, str, str]:
     child_id = client.post("/auth/register-parent", json={"email": email, "password_hash": "x", "child_name": "Be"}, headers=headers).json()["child_id"]
     code = client.post("/enroll-codes", json={"child_id": child_id}, headers=headers).json()["enroll_code"]
     device = client.post("/enroll", json={"enroll_code": code, "hostname": "vm"}).json()
-    return child_id, device["device_id"], device["device_token"]
+    return child_id, device["device_id"], device["access_token"]
 
 
 def csrf_of(page: str) -> str:
@@ -84,7 +84,7 @@ def test_dashboard(web: TestClient) -> None:
 def run() -> None:
     with TestClient(app) as client:
         test_api(client)
-    with TestClient(dashboard_app.app) as web:
+    with TestClient(dashboard_app.app, base_url="https://testserver") as web:
         test_dashboard(web)
 
 

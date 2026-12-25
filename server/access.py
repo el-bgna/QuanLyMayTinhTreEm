@@ -36,7 +36,9 @@ def accessible_child_ids(db: Session, parent: models.Parent) -> list[int]:
 
 
 def owned_devices_query(db: Session, parent: models.Parent):
-    return db.query(models.Device).filter(models.Device.child_id.in_(accessible_child_ids(db, parent)))
+    return db.query(models.Device).filter(
+        models.Device.child_id.in_(accessible_child_ids(db, parent)), models.Device.revoked_at.is_(None)
+    )
 
 
 def owned_device_ids(db: Session, parent: models.Parent) -> list[str]:

@@ -14,6 +14,11 @@ if %errorlevel% geq 8 goto :fail
 if not exist "%DST%\config.json" if exist "%SRC%config.json" copy "%SRC%config.json" "%DST%\" >nul
 cd /d "%DST%"
 
+if not exist server_cert.pem (
+    echo Thieu agent\server_cert.pem. Chay start_server.bat tren may server roi chep lai thu muc agent.
+    goto :fail
+)
+
 set "PY="
 for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
 if not defined PY for /f "delims=" %%i in ('python -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%i"
@@ -25,8 +30,9 @@ for %%i in ("%PY%") do set "PYW=%%~dpipythonw.exe"
 
 "%PY%" -m pip install -r requirements.txt || goto :fail
 
-if exist config.json goto :install
-set /p "SERVER_URL=Dia chi server (vd http://192.168.1.10:8000): "
+findstr /c:"refresh_token" config.json >nul 2>&1 && goto :install
+if exist config.json del config.json
+set /p "SERVER_URL=Dia chi server (vd https://192.168.56.1:8000): "
 set /p "ENROLL_CODE=Ma ghep doi 8 ky tu: "
 "%PY%" agent.py --server %SERVER_URL% --enroll-code %ENROLL_CODE% --enroll-only || goto :fail
 

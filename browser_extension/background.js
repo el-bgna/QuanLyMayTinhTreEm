@@ -1,7 +1,5 @@
 const DEFAULT_CONFIG = {
-  serverUrl: "http://127.0.0.1:8000",
   deviceId: "",
-  deviceToken: "",
   enabled: true,
   blockedDomains: [],
   domainReasons: {}
@@ -74,11 +72,9 @@ async function syncConfigFromAgent() {
     const res = await fetch("http://127.0.0.1:8765/extension-config", { cache: "no-store" });
     if (!res.ok) return null;
     const data = await res.json();
-    if (data && data.ok && data.deviceId && data.deviceToken) {
+    if (data && data.ok && data.deviceId) {
       const nextCfg = {
-        serverUrl: String(data.serverUrl || DEFAULT_CONFIG.serverUrl).replace(/\/+$/, ""),
         deviceId: String(data.deviceId),
-        deviceToken: String(data.deviceToken),
         enabled: data.enabled !== false,
         blockedDomains: Array.isArray(data.blockedDomains) ? data.blockedDomains : [],
         domainReasons: (data.domainReasons && typeof data.domainReasons === "object") ? data.domainReasons : {}
@@ -113,10 +109,6 @@ function extractHostname(rawUrl) {
   } catch {
     return "";
   }
-}
-
-function makeIdempotencyKey(deviceId, eventType, host, bucketSec) {
-  return `ext_${eventType}_${deviceId}_${host}_${bucketSec}`;
 }
 
 function notifyBlockedDomain(host, reason) {
@@ -157,8 +149,6 @@ async function redirectTabToBlockedPage(tabId, host, reason) {
 async function reportHost(host, tabId = null) {
   const cfg = await getConfig();
   if (!cfg.enabled) return;
-  const baseUrl = (cfg.serverUrl || DEFAULT_CONFIG.serverUrl).replace(/\/+$/, "");
-  if (baseUrl.includes(host)) return;
 
   const blockedMatch = findBlockedMatch(host, cfg);
   const eventType = blockedMatch ? "blocked_domain" : "domain_query";
@@ -173,34 +163,15 @@ async function reportHost(host, tabId = null) {
     await redirectTabToBlockedPage(tabId, host, reason);
   }
 
-  if (!cfg.deviceId || !cfg.deviceToken) return;
+  if (!cfg.deviceId) return;
   if (nowMs - prevMs < DEDUP_WINDOW_MS) return;
   recentSent.set(dedupKey, nowMs);
 
-  const bucketSec = Math.floor(nowMs / 1000 / 30);
-  const detail = blockedMatch
-    ? { source: "browser_extension", duration_sec: 0, reason, matched_domain: blockedMatch.domain }
-    : { source: "browser_extension", duration_sec: 0 };
-
-  const payload = {
-    device_id: cfg.deviceId,
-    events: [{
-      idempotency_key: makeIdempotencyKey(cfg.deviceId, eventType, host, bucketSec),
-      event_type: eventType,
-      target: host,
-      occurred_at: new Date(nowMs).toISOString(),
-      detail
-    }]
-  };
-
   try {
-    const res = await fetch(`${baseUrl}/events`, {
+    const res = await fetch("http://127.0.0.1:8765/extension-event", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${cfg.deviceToken}`
-      },
-      body: JSON.stringify(payload)
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_type: eventType, target: host })
     });
     if (!res.ok) recentSent.delete(dedupKey);
   } catch {
