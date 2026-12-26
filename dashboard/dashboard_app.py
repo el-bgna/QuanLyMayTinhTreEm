@@ -593,6 +593,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "daily_limit_today": effective_daily_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
+        "allowed_apps": ", ".join((policy_data or {}).get("allowed_apps", [])),
         "domain_reasons": domain_reasons_map,
         "app_reasons": app_reasons_map,
         "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
@@ -960,6 +961,25 @@ def revoke_device(device_id: str, request: Request, csrf_token: str = Form("")):
     if response.status_code != 200:
         raise HTTPException(status_code=response.status_code, detail="Không gỡ được thiết bị.")
     SELECTED_DEVICE.pop(user["email"], None)
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/allow-list")
+def save_allow_list(request: Request, allowed_apps: str = Form(""), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id and user_owns_device(user["email"], device_id):
+        with server_client(request, user["email"]) as client:
+            r = client.put(
+                f"/policy/{device_id}/allow-list",
+                headers=server_headers(request, user["email"]),
+                json={"allowed_apps": allowed_apps.split(",")},
+            )
+            if r.status_code >= 400:
+                raise HTTPException(status_code=r.status_code, detail=r.json().get("detail", "Không lưu được"))
     return RedirectResponse("/dashboard", status_code=302)
 
 

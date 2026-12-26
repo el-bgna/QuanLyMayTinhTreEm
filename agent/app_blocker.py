@@ -108,6 +108,7 @@ class AppBlocker:
         blocked_sha256: Iterable[str] | None = None,
         learned_map: dict[str, list[str]] | None = None,
         allowed_sha256: Iterable[str] | None = None,
+        allowed_names: Iterable[str] = (),
         policy_source: str = "Chính sách phụ huynh",
         cooldown_sec: float = 15.0,
     ) -> None:
@@ -125,6 +126,7 @@ class AppBlocker:
             blocked_sha256=blocked_sha256 or [],
             learned_map=learned_map or {},
             allowed_sha256=allowed_sha256 or [],
+            allowed_names=allowed_names,
             policy_source=policy_source,
         )
 
@@ -135,6 +137,7 @@ class AppBlocker:
         learned_map: dict[str, list[str]],
         allowed_sha256: Iterable[str],
         policy_source: str | None = None,
+        allowed_names: Iterable[str] = (),
     ) -> None:
         if policy_source:
             self.policy_source = policy_source
@@ -143,6 +146,8 @@ class AppBlocker:
             for x in (blocked_names or [])
             if _norm_exe(x) and _norm_exe(x) not in EXEMPT_NAMES
         }
+        # Danh sach cho phep thang chan theo ten; chan theo ma bam (chong doi ten) van giu
+        self.blocked_names -= {_norm_exe(x) for x in (allowed_names or [])}
         self.blocked_sha256 = {str(x).strip().lower() for x in (blocked_sha256 or []) if str(x).strip()}
         self.allowed_sha256 = {str(x).strip().lower() for x in (allowed_sha256 or []) if str(x).strip()}
 

@@ -8,6 +8,7 @@ import traceback
 import tkinter as tk
 from tkinter import messagebox
 import urllib.request
+import uuid
 import webbrowser
 
 try:
@@ -22,6 +23,15 @@ except ImportError:
     raise
 
 LOCAL_AGENT_API = "http://127.0.0.1:8765"
+TRAY_INSTANCE = uuid.uuid4().hex
+
+
+def local_token() -> str:
+    """Doc moi lan goi vi service tao token moi khi khoi dong lai."""
+    try:
+        return (Path(__file__).resolve().parent / "local_token").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
 
 
 def format_hms(sec: int) -> str:
@@ -101,7 +111,7 @@ def report_activity_loop(icon_is_visible):
             req = urllib.request.Request(
                 f"{LOCAL_AGENT_API}/user-activity",
                 data=json.dumps({"idle_sec": idle, "session_id": sid.value, "icon_visible": icon_is_visible(), "app": foreground_app()}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-OGK-Token": local_token()},
             )
             urllib.request.urlopen(req, timeout=2).close()
         except Exception:
@@ -186,7 +196,7 @@ class ChildTrayApp:
     def fetch_local_status(self):
         while self.running:
             try:
-                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", headers={"X-OGK-Tray": "1"}, method="GET")
+                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", headers={"X-OGK-Tray": "1", "X-OGK-Token": local_token(), "X-OGK-Tray-Instance": TRAY_INSTANCE}, method="GET")
                 with urllib.request.urlopen(req, timeout=2) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))

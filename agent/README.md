@@ -65,3 +65,8 @@ Nhấn `Ctrl+C` để dừng, sau đó chạy `net start OGKAgent`. Không chạ
 | Không chặn được web | Đóng hẳn trình duyệt rồi mở lại; tắt VPN/proxy |
 | Máy mất mạng sau khi tắt agent | `Get-NetAdapter \| Set-DnsClientServerAddress -ResetServerAddresses` (PowerShell Admin) |
 | Không thấy tray | Đăng nhập lại, hoặc chạy `pythonw "C:\Program Files\OGK\agent\tray_ui.py"` |
+
+## 8. Bảo mật cục bộ
+
+- Service tạo tệp `local_token` mới mỗi lần khởi động; tray phải gửi token này. Trẻ đọc được tệp nên đây không phải hàng rào tuyệt đối.
+- Máy đã ghép đôi từ trước cần ghép đôi lại để gắn device fingerprint.

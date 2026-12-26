@@ -144,6 +144,7 @@ def policy_snapshot(policy: models.Policy) -> dict[str, str]:
         "Hạn mức cuối tuần (phút)": str(weekend),
         "Web bị chặn": ", ".join(json.loads(policy.blocked_domains_json or "[]")) or "trống",
         "App bị chặn": ", ".join(json.loads(policy.blocked_apps_json or "[]")) or "trống",
+        "App được phép": ", ".join(saved.get("_allowed_apps", [])) or "trống",
         "Lý do chặn web": "; ".join(f"{k}: {v}" for k, v in sorted(reasons.get("domains", {}).items())) or "trống",
         "Lý do chặn app": "; ".join(f"{k}: {v}" for k, v in sorted(reasons.get("apps", {}).items())) or "trống",
         "SafeSearch": "bật" if policy.safesearch_enabled else "tắt",

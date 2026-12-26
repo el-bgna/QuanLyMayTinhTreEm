@@ -4,6 +4,7 @@ import ctypes
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -54,6 +55,7 @@ GRACE_PERIOD_SEC = 60.0
 NOTICE_BEFORE_LOCK_SEC = 15.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
+LOCAL_TOKEN_NAME = "local_token"
 SERVICE_MODE = False  # agent_service.py đặt thành True
 TRAY_STALE_SEC = 10
 STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
@@ -403,6 +405,21 @@ def api_request(url: str, method: str = "GET", payload: dict | None = None, toke
     return json.loads(raw) if raw else {}
 
 
+def device_fingerprint() -> str:
+    """Ma bam dinh danh may (MachineGuid cua Windows), khong gui gia tri goc."""
+    raw: str = ""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                                0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                raw = str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        except OSError as exc:
+            safe_log(f"[agent] Khong doc duoc MachineGuid: {exc}")
+    raw = raw or f"{uuid.getnode()}-{socket.gethostname()}"
+    return hashlib.sha256(f"ogk-device:{raw}".encode("utf-8")).hexdigest()
+
+
 def enroll_device(server_url: str, enroll_code: str) -> dict:
     res = api_request(
         f"{server_url.rstrip('/')}/enroll",
@@ -412,6 +429,7 @@ def enroll_device(server_url: str, enroll_code: str) -> dict:
             "hostname": socket.gethostname() or "win11-client",
             "os_version": f"{platform.system()} {platform.release()}",
             "agent_version": "0.3.4",
+            "fingerprint": device_fingerprint(),
         },
         timeout=8.0,
     )
@@ -609,6 +627,12 @@ def show_transparent_block_popup(title: str, message: str, key: str = "") -> Non
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def apps_to_close(apps: list[str], allowed_names: list[str]) -> list[str]:
+    """Ung dung trong danh sach cho phep khong bi dong khi het gio."""
+    allowed = {str(a).strip().lower().removesuffix(".exe") for a in allowed_names}
+    return [a for a in apps if a.lower().removesuffix(".exe") not in allowed]
+
+
 def enforce_blocked_apps_legacy(blocked_apps: list[str]) -> list[str]:
     if os.name != "nt" or not blocked_apps:
         return []
@@ -666,13 +690,33 @@ def _format_warn_label(mark_sec: int) -> str:
     return f"{mark_sec // 60} phút" if mark_sec >= 60 and mark_sec % 60 == 0 else f"{mark_sec} giây"
 
 
+def startup_notice(instance: str) -> dict:
+    return {
+        "id": f"start-{instance}",
+        "title": "Đồng hành cùng em đã khởi động",
+        "message": "Máy này đang áp dụng quy tắc của gia đình. Bấm biểu tượng ở khay hệ thống để xem chi tiết.",
+    }
+
+
 class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
 def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None, notifier=None) -> ThreadingLocalHTTPServer:
+    # Token cuc bo: doi moi moi lan service khoi dong, chi tray doc tu thu muc cai dat
+    local_token: str = secrets.token_hex(32)
+    try:
+        (BASE_DIR / LOCAL_TOKEN_NAME).write_text(local_token, encoding="ascii")
+    except OSError as exc:
+        safe_log(f"[agent] KHONG ghi duoc token cuc bo: {exc}")
+    greeted_trays: set[str] = set()
+
     class LocalHandler(BaseHTTPRequestHandler):
+        def _has_local_token(self) -> bool:
+            sent: str = self.headers.get("X-OGK-Token") or ""
+            return hmac.compare_digest(sent.encode("utf-8"), local_token.encode("ascii"))
+
         def log_message(self, format, *args):
             pass
 
@@ -729,7 +773,11 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                         limit_min = int(policy_obj.get("daily_limit_minutes", 120))
                         used_sec = int(cfg.get("used_seconds", 0))
                         rem_sec = max(0, limit_min * 60 - used_sec)
-                        is_tray: bool = self.headers.get("X-OGK-Tray") == "1"
+                        is_tray: bool = self.headers.get("X-OGK-Tray") == "1" and self._has_local_token()
+                        instance: str = (self.headers.get("X-OGK-Tray-Instance") or "")[:64]
+                        if is_tray and instance and instance not in greeted_trays:
+                            greeted_trays.add(instance)
+                            state_ref.setdefault("pending_notifications", []).append(startup_notice(instance))
                         pending_notifs = []
                         if is_tray:
                             pending_notifs = list(state_ref.get("pending_notifications", []))
@@ -794,7 +842,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
         def do_POST(self):
             try:
                 if self.path == "/user-activity":
-                    if self.headers.get("Origin"):  # chỉ nhận từ tray, không nhận từ trang web
+                    if self.headers.get("Origin") or not self._has_local_token():  # chỉ nhận từ tray
                         self.send_response(403)
                         self.end_headers()
                         return
@@ -978,6 +1026,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         blocked_sha256=init_pol.get("blocked_app_hashes") or [],
         learned_map=init_learned_map,
         allowed_sha256=init_pol.get("allowed_app_hashes") or [],
+        allowed_names=init_pol.get("allowed_apps") or [],
         policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
     )
 
@@ -1007,11 +1056,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             state_ref.setdefault("pending_notifications", []).append(notice)
 
     notifier = BlockNotifier(blocked_rules, blocked_reasons, push_notice)
-    push_notice({
-        "id": f"start-{int(time.time())}",
-        "title": "Đồng hành cùng em đã khởi động",
-        "message": "Máy này đang áp dụng quy tắc của gia đình. Bấm biểu tượng ở khay hệ thống để xem chi tiết.",
-    })
 
     def on_dns_event(ev_type: str, domain: str) -> None:
         name: str = domain.strip().lower().rstrip(".")
@@ -1161,7 +1205,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 f"{server_url}/heartbeat",
                 method="POST",
                 payload={"device_id": device_id, "policy_version": int(cfg.get("policy_version", 1)),
-                         "uptime_sec": int(cfg.get("used_seconds", 0)), "agent_status": "no_icon"},
+                         "uptime_sec": int(cfg.get("used_seconds", 0)), "agent_status": "no_icon",
+                         "fingerprint": device_fingerprint()},
                 token=token,
                 timeout=2.5,
             )
@@ -1210,6 +1255,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         "agent_status": "running",
                         "is_idle": is_idle_now,
                         "child_is_admin": console_user_is_admin(),
+                        "fingerprint": device_fingerprint(),
                     },
                     token=token,
                     timeout=2.5,
@@ -1301,6 +1347,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     last_tick = time.monotonic()
     grace_started_mono: float | None = None
     grace_reason = ""
+    relock = False
+    locked_since_notice = False
     warned_marks: set[int] = set()
     warned_day = today_str()
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
@@ -1343,6 +1391,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 blocked_sha256 = list(pol.get("blocked_app_hashes") or [])
                 learned_map = _normalize_learned_map(cfg.get("learned_app_map"), blocked_names)
                 allowed_sha256 = list(pol.get("allowed_app_hashes") or [])
+                allowed_names = list(pol.get("allowed_apps") or [])
                 policy_source = f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})"
 
                 limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
@@ -1360,6 +1409,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 learned_map=learned_map,
                 allowed_sha256=allowed_sha256,
                 policy_source=policy_source,
+                allowed_names=allowed_names,
             )
             blocker_results = app_blocker.enforce_once(notify_callback=on_app_blocked)
             learned_now = app_blocker.learned_as_lists()
@@ -1381,8 +1431,14 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             do_lock_apps = False
             do_lock_ws = False
 
+            # Tre dang nhap lai sau khi bi khoa: phai thong bao lai truoc khi khoa tiep
+            user_active = not session_is_locked() and (not SERVICE_MODE or console_has_user())
+            if locked_since_notice and user_active and now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= 5.0:
+                grace_started_mono, locked_since_notice, relock = None, False, True
+
             if schedule_ok and used_seconds < limit_sec and not force_locked:
                 grace_started_mono = None
+                relock = locked_since_notice = False
                 for mark in WARN_THRESHOLDS_SEC:
                     if remaining_sec <= mark and mark not in warned_marks:
                         warned_marks.add(mark)
@@ -1400,7 +1456,10 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     why, wait = "Ngoài khung giờ cho phép", NOTICE_BEFORE_LOCK_SEC
                 else:
                     why, wait = "Hết hạn mức trong ngày", GRACE_PERIOD_SEC
+                if relock:
+                    wait = NOTICE_BEFORE_LOCK_SEC
                 if grace_started_mono is None or why != grace_reason:
+                    locked_since_notice = False
                     grace_started_mono, grace_reason = now_mono, why
                     title = "Máy sắp bị khóa"
                     msg = f"Lý do: {why}.\nSau khoảng {int(wait)} giây máy sẽ khóa và một số ứng dụng sẽ đóng. Em hãy lưu bài nhé."
@@ -1412,7 +1471,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     do_lock_apps = True
                     if os.name == "nt" and (now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= LOCK_COOLDOWN_SEC):
                         state_ref["last_lock_mono"] = now_mono
-                        do_lock_ws = True
+                        do_lock_ws = locked_since_notice = True
 
             lock_reason: str = ""
             if do_lock_apps:
@@ -1435,7 +1494,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     show_transparent_block_popup(title, msg, key=f"warn-{mark}")
 
             if do_lock_apps:
-                enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
+                enforce_blocked_apps_legacy(apps_to_close(DEFAULT_TIMEUP_APPS, allowed_names))
             if do_lock_ws:
                 threading.Thread(target=lock_screen, daemon=True).start()
 

@@ -132,6 +132,16 @@
 </div>
 
 <div class="card">
+  <strong>Ứng dụng luôn được phép</strong>
+  <div class="hint-text">Không bị chặn theo tên và không bị đóng khi hết giờ. Cách nhau bằng dấu phẩy, ví dụ: winword.exe, notepad.exe</div>
+  <form method="post" action="/allow-list">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="text" name="allowed_apps" value="{{ child.allowed_apps }}" style="width:100%;">
+    <button type="submit">Lưu danh sách cho phép</button>
+  </form>
+</div>
+
+<div class="card">
   <h3>Cấu hình hạn mức & danh sách chặn</h3>
   <form method="post" action="/children/{{ child.id }}/policy" id="policy-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />

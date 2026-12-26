@@ -74,6 +74,7 @@ class Device(Base):
     revoked_at = Column(DateTime(timezone=True), nullable=True)
     policy_key = Column(Encrypted("devices.policy_key"), nullable=True)
     child_is_admin = Column(Boolean, nullable=True)
+    fingerprint = Column(String(64), nullable=True)
     current_policy_version = Column(Integer, default=0)
     agent_status = Column(String(32), default="offline")
     uptime_sec = Column(Integer, default=0)

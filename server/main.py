@@ -38,6 +38,7 @@ def _ensure_sqlite_columns() -> None:
             "revoked_at": "ALTER TABLE devices ADD COLUMN revoked_at DATETIME",
             "policy_key": "ALTER TABLE devices ADD COLUMN policy_key VARCHAR(64)",
             "child_is_admin": "ALTER TABLE devices ADD COLUMN child_is_admin BOOLEAN",
+            "fingerprint": "ALTER TABLE devices ADD COLUMN fingerprint VARCHAR(64)",
             "force_locked": "ALTER TABLE devices ADD COLUMN force_locked BOOLEAN DEFAULT 0 NOT NULL",
             "bonus_until": "ALTER TABLE devices ADD COLUMN bonus_until DATETIME",
         }
@@ -515,6 +516,7 @@ class EnrollRequest(BaseModel):
     hostname: str
     os_version: str | None = None
     agent_version: str | None = None
+    fingerprint: str | None = None
 
 
 class HeartbeatRequest(BaseModel):
@@ -524,6 +526,7 @@ class HeartbeatRequest(BaseModel):
     agent_status: str = "running"
     is_idle: bool = False
     child_is_admin: bool | None = None
+    fingerprint: str | None = None
 
 
 class WipeAckRequest(BaseModel):
@@ -574,6 +577,10 @@ class BlockListRequest(BaseModel):
 class RefreshRequest(BaseModel):
     device_id: str
     refresh_token: str
+
+
+class AllowListRequest(BaseModel):
+    allowed_apps: list[str] = []
 
 
 class CategoryBlockRequest(BaseModel):
@@ -1023,6 +1030,7 @@ def enroll_device(payload: EnrollRequest, request: Request, db: Session = Depend
         hostname=payload.hostname,
         os_version=payload.os_version,
         agent_version=payload.agent_version,
+        fingerprint=(payload.fingerprint or "")[:64] or None,
         policy_key=secrets.token_hex(32),
         current_policy_version=1,
         agent_status="online",
@@ -1088,6 +1096,9 @@ def device_heartbeat(
     db: Session = Depends(get_db),
 ):
     device = verify_device_token(db, payload.device_id, credentials)
+    if device.fingerprint and payload.fingerprint != device.fingerprint:
+        # Token bi chep sang may khac: tu choi
+        raise HTTPException(status_code=403, detail="Device fingerprint mismatch")
     now = utcnow()
     device.last_seen = now
     device.uptime_sec = payload.uptime_sec
@@ -1210,7 +1221,7 @@ def get_policy(
     apps = json.loads(policy.blocked_apps_json or "[]")
     raw_sched = json.loads(policy.schedule_7x48_json or "{}")
     reasons = raw_sched.get("_reasons", {}) if isinstance(raw_sched, dict) else {}
-    clean_sched = {k: v for k, v in raw_sched.items() if k not in ("_reasons", "_quota")} if isinstance(raw_sched, dict) else {}
+    clean_sched = {k: v for k, v in raw_sched.items() if k not in ("_reasons", "_quota", "_allowed_apps")} if isinstance(raw_sched, dict) else {}
     body = {
         "device_id": policy.device_id,
         "policy_version": policy.policy_version,
@@ -1220,6 +1231,7 @@ def get_policy(
         "schedule_7x48": clean_sched,
         "blocked_domains": domains,
         "blocked_apps": apps,
+        "allowed_apps": raw_sched.get("_allowed_apps", []),
         "domain_reasons": reasons.get("domains", {}) if isinstance(reasons, dict) else {},
         "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
@@ -1349,14 +1361,14 @@ def list_devices(request: Request, db: Session = Depends(get_db)):
 
 
 @app.get("/events")
-def list_events(request: Request, device_id: str | None = None, limit: int = 100, db: Session = Depends(get_db)):
+def list_events(request: Request, device_id: str | None = None, limit: int = 100, offset: int = 0, db: Session = Depends(get_db)):
     parent = access.current_parent(request, db)
     query = db.query(models.EventLog).filter(models.EventLog.device_id.in_(access.owned_device_ids(db, parent)))
     limit = max(1, min(limit, 500))
     if device_id:
         query = query.filter(models.EventLog.device_id == device_id)
     query = query.filter(models.EventLog.event_type.notin_(["domain_query", "app_start", "app_stop"]))
-    rows = query.order_by(models.EventLog.id.desc()).limit(limit).all()
+    rows = query.order_by(models.EventLog.id.desc()).offset(max(0, offset)).limit(limit).all()
     return [
         {
             "id": e.id,
@@ -1378,19 +1390,21 @@ def list_audit_logs(
     request: Request,
     child_id: int | None = None,
     limit: int = 50,
+    offset: int = 0,
     db: Session = Depends(get_db),
 ):
     parent = access.current_parent(request, db)
     limit = max(1, min(limit, 500))
+    offset = max(0, min(offset, 100_000))
     if child_id is not None:
         child_ids = [access.owned_child(db, parent, child_id).id]
     else:
         child_ids = access.accessible_child_ids(db, parent)
     found = {}
     for owned_id in child_ids:
-        for log in audit.child_audit_rows(db, owned_id, limit):
+        for log in audit.child_audit_rows(db, owned_id, offset + limit):
             found[log.id] = log
-    rows = [found[key] for key in sorted(found, reverse=True)][:limit]
+    rows = [found[key] for key in sorted(found, reverse=True)][offset:offset + limit]
     return [audit.serialize_log(log) for log in rows]
 
 
@@ -1450,6 +1464,7 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
 
     sched_to_save = dict(payload.schedule_7x48 or {})
+    sched_to_save["_allowed_apps"] = [a for a in old_schedule.get("_allowed_apps", []) if a not in clean_apps]
     sched_to_save["_reasons"] = {"domains": domain_reasons, "apps": app_reasons}
     sched_to_save["_quota"] = {
         "weekday": payload.quota_weekday if payload.quota_weekday is not None else old_quota.get("weekday", new_limit),
@@ -1510,6 +1525,7 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
         raise HTTPException(status_code=400, detail="Thiếu lí do chặn: " + ", ".join(missing))
 
     sched = json.loads(policy.schedule_7x48_json or "{}")
+    sched["_allowed_apps"] = [a for a in sched.get("_allowed_apps", []) if a not in apps]
     sched["_reasons"] = {
         "domains": {d: dom_reasons[d] for d in domains},
         "apps": {a: app_reasons[a] for a in apps},
@@ -1527,6 +1543,33 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
     db.commit()
     await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
     return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps}
+
+
+@app.put("/policy/{device_id}/allow-list", dependencies=[Depends(require_dashboard)])
+async def set_allow_list(device_id: str, payload: AllowListRequest, request: Request, db: Session = Depends(get_db)):
+    """Ung dung luon duoc phep: khong bi chan theo ten, khong bi dong khi het gio."""
+    access.owned_device(db, access.current_parent(request, db), device_id)
+    policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    before = audit.policy_snapshot(policy)
+    allowed = list(dict.fromkeys(a.strip().lower() for a in payload.allowed_apps if a.strip()))
+    overlap = [a for a in allowed if a in json.loads(policy.blocked_apps_json or "[]")]
+    if overlap:
+        raise HTTPException(status_code=400, detail="Đang nằm trong danh sách chặn: " + ", ".join(overlap))
+    sched = json.loads(policy.schedule_7x48_json or "{}")
+    sched["_allowed_apps"] = allowed
+    policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
+    policy.policy_version = policy.policy_version + 1
+    policy.signature = sign_policy_payload(device_id, policy.policy_version, policy.daily_limit_minutes,
+                                           json.loads(policy.blocked_domains_json or "[]"))
+    policy.updated_at = utcnow()
+    old_value, new_value = audit.diff_snapshots(before, audit.policy_snapshot(policy))
+    actor_name, client_ip = audit.resolve_identity(request)
+    audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
+    db.commit()
+    await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
+    return {"policy_version": policy.policy_version, "allowed_apps": allowed}
 
 
 @app.put("/policy/{device_id}/category-block", dependencies=[Depends(require_dashboard)])
