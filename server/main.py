@@ -109,6 +109,20 @@ NOISE_EXACT = {
     "windowsupdate.com",
     "digicert.com",
     "ocsp.digicert.com",
+    "facebook.net",
+    "fbsbx.com",
+    "googleapis.com",
+    "googlevideo.com",
+    "gvt1.com",
+    "gvt2.com",
+    "app-measurement.com",
+    "recaptcha.net",
+    "windows.com",
+    "windows.net",
+    "office.net",
+    "azureedge.net",
+    "msftconnecttest.com",
+    "msftncsi.com",
 }
 
 NOISE_PATTERNS = re.compile(
@@ -377,6 +391,17 @@ def is_noise_domain(domain: str) -> bool:
     return False
 
 
+DIRECT_HOST_PREFIXES = {"", "www", "m", "mobile", "vi", "en", "docs", "drive", "mail"}
+
+
+def is_direct_host(raw: str | None) -> bool:
+    host = (raw or "").split("|", 1)[0].strip().lower().rstrip(".")
+    registrable = to_registrable_domain(host)
+    if not registrable or not host.endswith(registrable):
+        return True
+    return host[: len(host) - len(registrable)].rstrip(".") in DIRECT_HOST_PREFIXES
+
+
 def sanitize_event(raw_type: str, raw_target: str | None) -> tuple[str, str]:
     ev_type = EVENT_TYPE_ALIAS.get((raw_type or "").strip(), (raw_type or "").strip())
     if ev_type not in ALLOWED_EVENT_TYPES:
@@ -618,6 +643,12 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
     blocked_domains_cnt = 0
     category_stats: dict[str, dict] = {}
 
+    extension_days: set[str] = set()
+    for ev in rows:
+        from_extension = ev.event_type in {"domain_query", "blocked_domain"} and "browser_extension" in (ev.detail_json or "")
+        if from_extension and ev.occurred_at is not None:
+            extension_days.add(ev.occurred_at.strftime("%Y-%m-%d"))
+
     for ev in rows:
         occ = ev.occurred_at
         if occ is None:
@@ -656,8 +687,15 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
             dom_lower = to_registrable_domain(target)
             if not dom_lower:
                 continue
-            if ev_type != "blocked_domain" and is_noise_domain(target):
-                continue
+            if ev_type != "blocked_domain":
+                visited_in_browser = detail.get("source") == "browser_extension"
+                background = (
+                    occ.strftime("%Y-%m-%d") in extension_days
+                    or not detail.get("direct", True)
+                    or is_noise_domain(target)
+                )
+                if background and not visited_in_browser:
+                    continue
             entry = domain_stats.setdefault(
                 dom_lower, {"domain": dom_lower, "query_count": 0, "blocked_count": 0}
             )
@@ -1229,6 +1267,8 @@ def ingest_events(
         for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source", "category"):
             if k in detail:
                 safe_detail[k] = detail[k]
+        if norm_type == "domain_query":
+            safe_detail["direct"] = is_direct_host(item.target)
         db.add(models.EventLog(
             device_id=payload.device_id,
             idempotency_key=item.idempotency_key,
@@ -1317,6 +1357,7 @@ def list_events(request: Request, device_id: str | None = None, limit: int = 100
     limit = max(1, min(limit, 500))
     if device_id:
         query = query.filter(models.EventLog.device_id == device_id)
+    query = query.filter(models.EventLog.event_type != "domain_query")
     rows = query.order_by(models.EventLog.id.desc()).limit(limit).all()
     return [
         {

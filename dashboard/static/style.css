@@ -393,3 +393,14 @@ a {
     min-height: 42px;
   }
 }
+.table-wrap.scroll-box {
+  max-height: 420px;
+  overflow: auto;
+}
+
+.scroll-box thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f8fafc;
+}

@@ -40,7 +40,7 @@ for %%i in ("%PY%") do set "PYW=%%~dpipythonw.exe"
 
 "%PY%" -m pip install -r requirements.txt || goto :fail
 
-findstr /c:"refresh_token" data\config.json >nul 2>&1 && goto :install
+if exist data\config.json "%PY%" agent.py --check-enrollment && goto :install
 if exist data\config.json del data\config.json
 set /p "SERVER_URL=Dia chi server (vd https://192.168.56.1:8000): "
 set /p "ENROLL_CODE=Ma ghep doi 8 ky tu: "

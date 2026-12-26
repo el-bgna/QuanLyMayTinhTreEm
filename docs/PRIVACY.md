@@ -22,6 +22,8 @@ Nguyên tắc: chỉ thu siêu dữ liệu sử dụng. Không thu URL đầy đ
 | Mã ghép đôi | Ghép máy, ghi nhận sự đồng ý | Hết hiệu lực sau 10 phút, bản ghi còn trong database | Phụ huynh tạo mã |
 | Mã băm token, khóa ký chính sách | Xác thực thiết bị | Đến khi xóa thủ công | Không ai |
 
+Để hiện lý do khi trang bị chặn mà máy chưa cài tiện ích, agent nghe tại `127.0.0.1` cổng 80 và 443, chỉ đọc tên miền của kết nối rồi đóng ngay, không đọc nội dung.
+
 ## 2. Dữ liệu nằm trên máy của trẻ
 
 | Tệp | Nội dung | Ai đọc được |

@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 
 from app_blocker import AppBlocker
+from block_notice import BlockNotifier, start_sinkhole
 import secure_link
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
@@ -638,7 +639,7 @@ class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None, notifier=None) -> ThreadingLocalHTTPServer:
     class LocalHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -696,8 +697,11 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                         limit_min = int(policy_obj.get("daily_limit_minutes", 120))
                         used_sec = int(cfg.get("used_seconds", 0))
                         rem_sec = max(0, limit_min * 60 - used_sec)
-                        pending_notifs = list(state_ref.get("pending_notifications", []))
-                        state_ref["pending_notifications"] = []
+                        is_tray: bool = self.headers.get("X-OGK-Tray") == "1"
+                        pending_notifs = []
+                        if is_tray:
+                            pending_notifs = list(state_ref.get("pending_notifications", []))
+                            state_ref["pending_notifications"] = []
                         remote = state_ref.get("remote_summary") if isinstance(state_ref.get("remote_summary"), dict) else {}
                         stats = remote.get("stats") if isinstance(remote.get("stats"), dict) else {}
                         blocked_summary = stats.get("blocked_summary") if isinstance(stats.get("blocked_summary"), dict) else {}
@@ -784,6 +788,9 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     accepted: bool = kind in ("domain_query", "blocked_domain") and bool(target)
                     if accepted:
                         detail = {"source": "browser_extension", "duration_sec": 0}
+                        blocked_by_extension: bool = kind == "blocked_domain" and notifier is not None
+                        if blocked_by_extension:
+                            notifier.mark_extension(target)
                         with cfg_lock:
                             enqueue_event_fn(kind, target, detail=detail)
                     self.send_response(204 if accepted else 400)
@@ -823,6 +830,24 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
     return server
 
 
+def enrollment_still_valid(server_url: str, cfg: dict) -> bool:
+    enrolled: bool = bool(cfg.get("refresh_token")) and bool(cfg.get("device_id"))
+    if not enrolled:
+        return False
+    session = secure_link.DeviceSession(server_url, cfg["device_id"], cfg, save_config)
+    try:
+        session.refresh(str(cfg.get("access_token") or ""))
+    except urllib.error.HTTPError as exc:
+        rejected: bool = exc.code in (401, 403, 404)
+        if rejected:
+            print("May nay da bi go khoi tai khoan phu huynh. Can ghep doi lai.")
+            return False
+        print(f"Server tra loi loi {exc.code}, giu nguyen ghep doi cu.")
+    except Exception as exc:
+        print(f"Khong kiem tra duoc voi server ({exc}). Giu nguyen ghep doi cu.")
+    return True
+
+
 def main(argv: list[str] | None = None, stop_event: threading.Event | None = None) -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
@@ -834,6 +859,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     parser.add_argument("--capture-dns", action="store_true")
     parser.add_argument("--no-capture-dns", action="store_true")
     parser.add_argument("--enroll-only", action="store_true")
+    parser.add_argument("--check-enrollment", action="store_true")
     args = parser.parse_args(argv)
     stop_event = stop_event or threading.Event()
 
@@ -843,6 +869,9 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     cfg = load_config()
     server_url = (args.server or cfg.get("server_url") or "https://127.0.0.1:8000").rstrip("/")
     secure_link.require_https(server_url)
+
+    if args.check_enrollment:
+        sys.exit(0 if enrollment_still_valid(server_url, cfg) else 1)
 
     if args.enroll_code or not cfg.get("refresh_token"):
         code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
@@ -924,11 +953,49 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             "detail": detail if detail is not None else {"duration_sec": duration_sec},
         })
 
+    last_dns_event: dict[tuple[str, str], float] = {}
+
+    def blocked_rules() -> list[str]:
+        with cfg_lock:
+            policy_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+            custom: list[str] = list(policy_obj.get("blocked_domains") or [])
+            by_category: bool = bool(policy_obj.get("category_block_enabled", True))
+        return custom + category_blocked_domains(by_category)
+
+    def blocked_reasons() -> dict:
+        with cfg_lock:
+            reasons = cfg.get("domain_reasons")
+            return dict(reasons) if isinstance(reasons, dict) else {}
+
+    def push_notice(notice: dict) -> None:
+        with cfg_lock:
+            state_ref.setdefault("pending_notifications", []).append(notice)
+
+    notifier = BlockNotifier(blocked_rules, blocked_reasons, push_notice)
+
     def on_dns_event(ev_type: str, domain: str) -> None:
-        if domain.strip().lower().rstrip(".") != "example.com":
+        name: str = domain.strip().lower().rstrip(".")
+        if name == "example.com":
+            return
+        if ev_type == "blocked_domain":
+            notifier.notify(name)
+        now: float = time.monotonic()
+        with cfg_lock:
+            repeated: bool = (ev_type, name) in last_dns_event and now - last_dns_event[(ev_type, name)] < 60.0
+            if repeated:
+                return
+            last_dns_event[(ev_type, name)] = now
+            detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
+            enqueue_event(ev_type, domain, detail=detail)
+
+    def on_blocked_visit(host: str) -> None:
+        if notifier.notify(host):
             with cfg_lock:
-                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
-                enqueue_event(ev_type, domain, detail=detail)
+                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(host)}
+                enqueue_event("blocked_domain", host, detail=detail)
+
+    if os.name == "nt":
+        start_sinkhole(on_blocked_visit, safe_log)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
     dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
@@ -1040,7 +1107,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         if not args.no_popup:
             show_transparent_block_popup(title, msg, key=proc_key)
 
-    local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
+    local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token, notifier=notifier)
 
     def stop_without_icon() -> None:
         safe_log("[agent] KHONG HIEN THI DUOC BIEU TUONG: agent tu dung (khong chay an).")

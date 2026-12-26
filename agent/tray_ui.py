@@ -72,6 +72,7 @@ class ChildTrayApp:
             "recent_usage": [],
         }
         self.seen_notification_ids: set[str] = set()
+        self.open_popups: set[tuple[str, str]] = set()
         self.has_initial_sync = False
         self.running = True
         self.icon = None
@@ -108,21 +109,32 @@ class ChildTrayApp:
         except Exception:
             pass
 
-        parent_win = (
-            self.active_win
-            if (self.active_win and self.active_win.winfo_exists())
-            else self.root
-        )
-        try:
-            parent_win.lift()
-            messagebox.showinfo(title, message, parent=parent_win)
-        except Exception:
+        if os.name == "nt":
+            self.show_topmost_popup(title, message)
+        else:
             messagebox.showinfo(title, message)
+
+    def show_topmost_popup(self, title: str, message: str):
+        key: tuple[str, str] = (title, message)
+        already_open: bool = key in self.open_popups
+        if already_open:
+            return
+        self.open_popups.add(key)
+        threading.Thread(target=self.run_popup, args=(title, message), daemon=True).start()
+
+    def run_popup(self, title: str, message: str):
+        import ctypes
+
+        flags: int = 0x00000040 | 0x00001000 | 0x00010000 | 0x00040000
+        try:
+            ctypes.windll.user32.MessageBoxW(None, message, title, flags)
+        finally:
+            self.open_popups.discard((title, message))
 
     def fetch_local_status(self):
         while self.running:
             try:
-                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", method="GET")
+                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", headers={"X-OGK-Tray": "1"}, method="GET")
                 with urllib.request.urlopen(req, timeout=2) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
