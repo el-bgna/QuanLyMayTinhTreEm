@@ -5,14 +5,7 @@ import threading
 import time
 from typing import Callable, Iterable
 
-from categorizer import DomainCategorizer
-
-ALWAYS_ALLOW_SUFFIXES = (
-    ".edu.vn",
-    ".gov.vn",
-    "tongdai111.vn",
-    "111.gov.vn",
-)
+from categorizer import DomainCategorizer, is_always_allowed
 
 SAFESEARCH_TARGET_MAP = {
     "google.com": "forcesafesearch.google.com",
@@ -185,8 +178,7 @@ class LocalDNSProxy:
             print(f"[dns_proxy] Loi emit event {nd}: {exc}")
 
     def _is_always_allowed(self, domain: str) -> bool:
-        d = _normalize_domain(domain)
-        return any(d == s.lstrip(".") or d.endswith(s) for s in ALWAYS_ALLOW_SUFFIXES)
+        return is_always_allowed(_normalize_domain(domain))
 
     def _is_blocked(self, domain: str) -> bool:
         d = _normalize_domain(domain)

@@ -25,6 +25,16 @@ CATEGORY_LABELS = {
 ALWAYS_BLOCKED = {"khong_phu_hop"}
 
 
+# NT6: ten mien khong bao gio bi chan (DNS, file hosts, extension dung chung)
+ALWAYS_ALLOW_SUFFIXES = (".edu.vn", ".gov.vn", "tongdai111.vn", "111.gov.vn")
+
+
+def is_always_allowed(domain: str) -> bool:
+    d = str(domain or "").strip().lower().rstrip(".")
+    d = d.split("://")[-1].split("/")[0]
+    return any(d == s.lstrip(".") or d.endswith("." + s.lstrip(".")) for s in ALWAYS_ALLOW_SUFFIXES)
+
+
 class DomainCategorizer:
     def __init__(self, table_path=BASE_DIR / "categories.csv", policy_path=BASE_DIR / "category_policy.json"):
         self.table: dict[str, str] = {}
@@ -55,6 +65,8 @@ class DomainCategorizer:
         return UNCLASSIFIED
 
     def is_blocked(self, domain: str, enabled: bool = True) -> bool:
+        if is_always_allowed(domain):
+            return False
         category = self.classify(domain)
         if not enabled and category not in ALWAYS_BLOCKED:
             return False

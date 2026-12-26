@@ -43,6 +43,9 @@ function findBlockedMatch(host, cfg) {
   const h = normalizeDomain(host);
   if (!h) return null;
 
+  // NT6: ten mien mien chan (giong agent/categorizer.py)
+  if (["edu.vn", "gov.vn", "tongdai111.vn"].some((s) => h === s || h.endsWith("." + s))) return null;
+
   const list = Array.isArray(cfg.blockedDomains) ? cfg.blockedDomains : [];
   const reasonsMap = (cfg.domainReasons && typeof cfg.domainReasons === "object")
     ? cfg.domainReasons

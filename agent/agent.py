@@ -25,7 +25,7 @@ from block_notice import BlockNotifier, start_sinkhole
 from usage_tracker import UsageTracker
 import secure_link
 from dns_proxy import LocalDNSProxy
-from categorizer import DomainCategorizer
+from categorizer import DomainCategorizer, is_always_allowed
 from tray_launcher import start_tray_watchdog
 from trusted_clock import TrustedClock
 
@@ -51,6 +51,7 @@ IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
 WARN_THRESHOLDS_SEC = (600, 300, 60)
 GRACE_PERIOD_SEC = 60.0
+NOTICE_BEFORE_LOCK_SEC = 15.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
 SERVICE_MODE = False  # agent_service.py đặt thành True
@@ -147,6 +148,25 @@ def console_user_is_admin() -> bool | None:
     except Exception as exc:
         safe_log(f"[agent] Khong kiem tra duoc quyen tai khoan: {exc}")
         return None
+
+
+def session_is_locked() -> bool:
+    """F1: True khi man hinh console dang khoa (Win+L), de ngung tinh gio ngay."""
+    if os.name != "nt":
+        return False
+    try:
+        wts = ctypes.windll.wtsapi32
+        buf, size = ctypes.c_void_p(), ctypes.c_ulong()
+        # 25 = WTSSessionInfoEx; SessionFlags o offset 16, 0 = dang khoa
+        if not wts.WTSQuerySessionInformationW(None, console_session_id(), 25, ctypes.byref(buf), ctypes.byref(size)):
+            return False
+        try:
+            return size.value >= 20 and ctypes.c_long.from_address(buf.value + 16).value == 0
+        finally:
+            wts.WTSFreeMemory(buf)
+    except Exception as exc:
+        safe_log(f"[agent] Khong doc duoc trang thai khoa: {exc}")
+        return False
 
 
 def lock_screen() -> None:
@@ -537,7 +557,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
     global _LAST_HOSTS_SIGNATURE
     if os.name != "nt" or not HOSTS_PATH.exists():
         return False
-    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}))
+    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d) and not is_always_allowed(_normalize_domain(d))}))
     if not force and domains == _LAST_HOSTS_SIGNATURE:
         return True
     try:
@@ -682,7 +702,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             "ok": True,
                             "deviceId": str(cfg.get("device_id") or device_id),
                             "enabled": True,
-                            "blockedDomains": list(pol_obj.get("blocked_domains") or []) + category_blocked_domains(
+                            "blockedDomains": [d for d in (pol_obj.get("blocked_domains") or []) if not is_always_allowed(d)] + category_blocked_domains(
                                 bool(pol_obj.get("category_block_enabled", True))
                             ),
                             "domainReasons": dom_reasons,
@@ -975,7 +995,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             policy_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
             custom: list[str] = list(policy_obj.get("blocked_domains") or [])
             by_category: bool = bool(policy_obj.get("category_block_enabled", True))
-        return custom + category_blocked_domains(by_category)
+        return [d for d in custom if not is_always_allowed(d)] + category_blocked_domains(by_category)
 
     def blocked_reasons() -> dict:
         with cfg_lock:
@@ -987,6 +1007,11 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             state_ref.setdefault("pending_notifications", []).append(notice)
 
     notifier = BlockNotifier(blocked_rules, blocked_reasons, push_notice)
+    push_notice({
+        "id": f"start-{int(time.time())}",
+        "title": "Đồng hành cùng em đã khởi động",
+        "message": "Máy này đang áp dụng quy tắc của gia đình. Bấm biểu tượng ở khay hệ thống để xem chi tiết.",
+    })
 
     def on_dns_event(ev_type: str, domain: str) -> None:
         name: str = domain.strip().lower().rstrip(".")
@@ -1073,9 +1098,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             elif action == "lock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = True
-                threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
-                if os.name == "nt":
-                    threading.Thread(target=lock_screen, daemon=True).start()
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
@@ -1278,6 +1300,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     last_tick = time.monotonic()
     grace_started_mono: float | None = None
+    grace_reason = ""
     warned_marks: set[int] = set()
     warned_day = today_str()
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
@@ -1292,7 +1315,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
             idle_sec = service_idle_seconds(state_ref) if SERVICE_MODE else get_idle_seconds()
-            is_idle = idle_sec > IDLE_LIMIT_SEC
+            is_idle = session_is_locked() or idle_sec > IDLE_LIMIT_SEC
 
             with cfg_lock:
                 for message in CLOCK.check():
@@ -1370,9 +1393,22 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                             enqueue_event("quota_warning", f"Còn {_format_warn_label(mark)}", max(0, remaining_sec))
                         break
             elif force_locked or not schedule_ok or used_seconds >= limit_sec:
-                if grace_started_mono is None and not force_locked and schedule_ok:
-                    grace_started_mono = now_mono
-                elif force_locked or not schedule_ok or (now_mono - grace_started_mono >= GRACE_PERIOD_SEC):
+                # NT4/F2: luon giai thich truoc khi khoa may va dong ung dung
+                if force_locked:
+                    why, wait = "Ba mẹ khóa máy", NOTICE_BEFORE_LOCK_SEC
+                elif not schedule_ok:
+                    why, wait = "Ngoài khung giờ cho phép", NOTICE_BEFORE_LOCK_SEC
+                else:
+                    why, wait = "Hết hạn mức trong ngày", GRACE_PERIOD_SEC
+                if grace_started_mono is None or why != grace_reason:
+                    grace_started_mono, grace_reason = now_mono, why
+                    title = "Máy sắp bị khóa"
+                    msg = f"Lý do: {why}.\nSau khoảng {int(wait)} giây máy sẽ khóa và một số ứng dụng sẽ đóng. Em hãy lưu bài nhé."
+                    with cfg_lock:
+                        state_ref.setdefault("pending_notifications", []).append({"id": f"lock-{int(time.time())}", "title": title, "message": msg})
+                    if not args.no_popup:
+                        show_transparent_block_popup(title, msg, key="lock-notice")
+                elif now_mono - grace_started_mono >= wait:
                     do_lock_apps = True
                     if os.name == "nt" and (now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= LOCK_COOLDOWN_SEC):
                         state_ref["last_lock_mono"] = now_mono
