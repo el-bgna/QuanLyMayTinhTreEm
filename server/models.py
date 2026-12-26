@@ -109,13 +109,14 @@ class EventLog(Base):
     __tablename__ = "event_logs"
 
     id = Column(Integer, primary_key=True, index=True)
-    device_id = Column(String(36), ForeignKey("devices.id"), index=True, nullable=False)
     idempotency_key = Column(String(128), unique=True, index=True, nullable=False)
-    event_type = Column(String(64), nullable=False)
-    target = Column(Encrypted("event_logs.target"), nullable=True)
-    detail_json = Column(Encrypted("event_logs.detail_json"), default="{}", nullable=False)
-    occurred_at = Column(DateTime(timezone=True), nullable=False)
-    received_at = Column(DateTime(timezone=True), default=utcnow)
+    occurred_at = Column("ts", DateTime(timezone=True), nullable=False)
+    device_id = Column(String(36), ForeignKey("devices.id"), index=True, nullable=False)
+    child_id = Column(Integer, ForeignKey("children.id"), nullable=False)
+    event_type = Column("type", String(32), nullable=False)
+    target = Column("subject", Encrypted("event_logs.target"), nullable=True)
+    duration_sec = Column(Integer, default=0, nullable=False)
+    policy_id = Column(String(16), default="1", nullable=False)
 
 
 class AccessRequest(Base):

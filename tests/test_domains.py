@@ -61,6 +61,33 @@ send("blocked_domain", "m.youtube.com")
 check("lan bi chan luon duoc dem", top() == ["facebook.com", "wikipedia.org", "youtube.com"])
 send("domain_query", "khanacademy.org", "browser_extension")
 send("domain_query", "bing.com", "browser_extension")
-check("co extension: chi dem trang that su mo trong trinh duyet", top() == ["bing.com", "khanacademy.org", "youtube.com"])
+check("trang extension bao luon duoc dem ke ca ten mien nen", top() == ["bing.com", "facebook.com", "khanacademy.org", "wikipedia.org", "youtube.com"])
 types = {event["event_type"] for event in client.get("/events", params={"device_id": device["device_id"]}, headers=headers).json()}
 check("su kien gan day khong con domain_query", types == {"blocked_domain"})
+
+
+def send_usage(event_type: str, target: str, duration: int) -> None:
+    counter[0] += 1
+    event = {"idempotency_key": f"k-{counter[0]}", "event_type": event_type, "target": target, "detail": {"duration_sec": duration}, "occurred_at": datetime.now(timezone.utc).isoformat()}
+    client.post("/events", json={"device_id": device["device_id"], "events": [event]}, headers=bearer)
+
+
+send_usage("app_start", "chrome.exe", 0)
+send_usage("app_stop", "chrome.exe", 600)
+send_usage("app_stop", "winword.exe", 120)
+send_usage("override_granted", "parent_add_15m", 900)
+send_usage("quota_warning", "Con 5 phut", 300)
+send_usage("locked", "Het han muc trong ngay", 0)
+send_usage("loai_la", "abc", 0)
+stats = client.get(f"/stats/{device['device_id']}", headers=headers).json()
+check("top ung dung co thoi luong", [(a["name"], a["duration_sec"]) for a in stats["top_apps"]] == [("chrome.exe", 600), ("winword.exe", 120)])
+check("bieu do chi cong thoi gian dung ung dung", stats["daily_series"][-1]["minutes"] == 12.0 and stats["weekly_series"][-1]["minutes"] == 12.0)
+
+from sqlalchemy import inspect
+
+from server.database import engine
+
+columns = [column["name"] for column in inspect(engine).get_columns("event_logs")]
+check("luoc do su kien dung theo de", sorted(columns) == sorted(["id", "idempotency_key", "ts", "device_id", "child_id", "type", "subject", "duration_sec", "policy_id"]))
+kinds = {event["event_type"] for event in client.get("/events", params={"device_id": device["device_id"]}, headers=headers).json()}
+check("canh bao, khoa may duoc luu; loai la bi bo", kinds == {"blocked_domain", "override_granted", "quota_warning", "locked"})

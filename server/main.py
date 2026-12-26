@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from server import access, audit, crypto, models, tokens
 from server.database import Base, SessionLocal, engine
+from server.migrations import migrate_event_logs
 from server.rate_limit import RateLimiter
 
 Base.metadata.create_all(bind=engine)
@@ -52,6 +53,7 @@ def _ensure_sqlite_columns() -> None:
 
 
 _ensure_sqlite_columns()
+migrate_event_logs(engine)
 crypto.encrypt_existing_rows(engine, Base.metadata)
 audit.install_audit_guards(engine)
 
@@ -81,6 +83,8 @@ ALLOWED_EVENT_TYPES = {
     "locked",
     "unlock_request",
     "override_granted",
+}
+AUDIT_EVENT_TYPES = {
     "policy_tamper_rejected",
     "policy_rollback_rejected",
     "command_acked",
@@ -404,9 +408,6 @@ def is_direct_host(raw: str | None) -> bool:
 
 def sanitize_event(raw_type: str, raw_target: str | None) -> tuple[str, str]:
     ev_type = EVENT_TYPE_ALIAS.get((raw_type or "").strip(), (raw_type or "").strip())
-    if ev_type not in ALLOWED_EVENT_TYPES:
-        ev_type = "domain_query" if "." in (raw_target or "") else "app_start"
-
     subj = (raw_target or "").split("|", 1)[0].strip()
     if ev_type in {"domain_query", "blocked_domain"}:
         subj = to_registrable_domain(subj)[:120]
@@ -627,8 +628,9 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
 
     daily_map: dict[str, int] = {}
     daily_keys: list[str] = []
+    local_now = now + timedelta(minutes=local_utc_offset_min())
     for i in range(days - 1, -1, -1):
-        d_str = (now - timedelta(days=i)).strftime("%Y-%m-%d")
+        d_str = (local_now - timedelta(days=i)).strftime("%Y-%m-%d")
         daily_keys.append(d_str)
         daily_map[d_str] = 0
 
@@ -643,11 +645,8 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
     blocked_domains_cnt = 0
     category_stats: dict[str, dict] = {}
 
-    extension_days: set[str] = set()
-    for ev in rows:
-        from_extension = ev.event_type in {"domain_query", "blocked_domain"} and "browser_extension" in (ev.detail_json or "")
-        if from_extension and ev.occurred_at is not None:
-            extension_days.add(ev.occurred_at.strftime("%Y-%m-%d"))
+    offset = timedelta(minutes=local_utc_offset_min())
+    today = (now + offset).date()
 
     for ev in rows:
         occ = ev.occurred_at
@@ -656,16 +655,16 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
         if occ.tzinfo is None:
             occ = occ.replace(tzinfo=timezone.utc)
 
-        detail = json.loads(ev.detail_json or "{}")
-        dur = max(0, int(detail.get("duration_sec", 0) or 0))
+        dur = max(0, int(ev.duration_sec or 0))
         ev_type = (ev.event_type or "").strip()
         target = (ev.target or "").strip()
 
-        if dur > 0:
-            day_key = occ.strftime("%Y-%m-%d")
+        if dur > 0 and ev_type in {"app_start", "app_stop"}:
+            local_day = (occ + offset).date()
+            day_key = local_day.strftime("%Y-%m-%d")
             if day_key in daily_map:
                 daily_map[day_key] += dur
-            age_days = max(0, (now.date() - occ.date()).days)
+            age_days = max(0, (today - local_day).days)
             week_idx = 3 - min(3, age_days // 7)
             weekly_sec[week_idx] += dur
 
@@ -687,21 +686,10 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
             dom_lower = to_registrable_domain(target)
             if not dom_lower:
                 continue
-            if ev_type != "blocked_domain":
-                visited_in_browser = detail.get("source") == "browser_extension"
-                background = (
-                    occ.strftime("%Y-%m-%d") in extension_days
-                    or not detail.get("direct", True)
-                    or is_noise_domain(target)
-                )
-                if background and not visited_in_browser:
-                    continue
             entry = domain_stats.setdefault(
                 dom_lower, {"domain": dom_lower, "query_count": 0, "blocked_count": 0}
             )
-            category = detail.get("category")
-            if category not in CATEGORY_LABELS:
-                category = categorizer.classify(target)
+            category = categorizer.classify(target)
             if entry.get("category", UNCLASSIFIED) == UNCLASSIFIED:
                 entry["category"] = category
                 entry["category_label"] = CATEGORY_LABELS[category]
@@ -715,11 +703,15 @@ def _build_device_stats(db: Session, device: models.Device, days: int = 7) -> di
                 entry["blocked_count"] += 1
                 blocked_domains_cnt += 1
 
-    today_key = now.strftime("%Y-%m-%d")
+    today_key = today.strftime("%Y-%m-%d")
+    seen = device.last_seen
+    if seen is not None and seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    seen_today = seen is not None and (seen + offset).date() == today
     uptime_now = max(0, int(device.uptime_sec or 0))
-    if today_key in daily_map and daily_map[today_key] == 0 and uptime_now > 0:
+    if seen_today and today_key in daily_map and uptime_now > daily_map[today_key]:
+        weekly_sec[3] += uptime_now - daily_map[today_key]
         daily_map[today_key] = uptime_now
-        weekly_sec[3] += uptime_now
 
     daily_series = [
         {"date": k, "label": f"{k[8:10]}/{k[5:7]}", "minutes": round(daily_map[k] / 60, 1)}
@@ -1243,10 +1235,11 @@ def get_policy(
 @app.post("/events")
 def ingest_events(
     payload: EventsBatchRequest,
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ):
-    verify_device_token(db, payload.device_id, credentials)
+    device = verify_device_token(db, payload.device_id, credentials)
     policy = db.query(models.Policy).filter(models.Policy.device_id == payload.device_id).first()
     policy_id = str(policy.policy_version) if policy else "1"
     accepted = 0
@@ -1260,23 +1253,28 @@ def ingest_events(
             continue
         norm_type, norm_subject = sanitize_event(item.event_type, item.target)
         detail = item.detail if isinstance(item.detail, dict) else {}
-        safe_detail = {
-            "duration_sec": max(0, int(detail.get("duration_sec", 0) or 0)),
-            "policy_id": policy_id,
-        }
-        for k in ("remaining_sec", "threshold_sec", "reason", "cmd_id", "latency_ms", "source", "category"):
-            if k in detail:
-                safe_detail[k] = detail[k]
-        if norm_type == "domain_query":
-            safe_detail["direct"] = is_direct_host(item.target)
-        db.add(models.EventLog(
-            device_id=payload.device_id,
-            idempotency_key=item.idempotency_key,
-            event_type=norm_type,
-            target=norm_subject,
-            detail_json=json.dumps(safe_detail),
-            occurred_at=item.occurred_at,
-        ))
+        if norm_type in AUDIT_EVENT_TYPES:
+            audit.write_audit(
+                db, payload.device_id, norm_type, payload.device_id, _extract_client_ip(request),
+                "Máy của trẻ báo", norm_subject, {"idempotency_key": item.idempotency_key},
+            )
+        elif norm_type in ALLOWED_EVENT_TYPES:
+            background: bool = (
+                norm_type == "domain_query"
+                and detail.get("source") != "browser_extension"
+                and (not is_direct_host(item.target) or is_noise_domain(item.target or ""))
+            )
+            if not background:
+                db.add(models.EventLog(
+                    idempotency_key=item.idempotency_key,
+                    occurred_at=item.occurred_at,
+                    device_id=payload.device_id,
+                    child_id=device.child_id,
+                    event_type=norm_type,
+                    target=norm_subject,
+                    duration_sec=max(0, min(86400, int(detail.get("duration_sec", 0) or 0))),
+                    policy_id=policy_id,
+                ))
         accepted += 1
     db.commit()
     return {"accepted": accepted, "deduplicated": deduplicated}
@@ -1357,7 +1355,7 @@ def list_events(request: Request, device_id: str | None = None, limit: int = 100
     limit = max(1, min(limit, 500))
     if device_id:
         query = query.filter(models.EventLog.device_id == device_id)
-    query = query.filter(models.EventLog.event_type != "domain_query")
+    query = query.filter(models.EventLog.event_type.notin_(["domain_query", "app_start", "app_stop"]))
     rows = query.order_by(models.EventLog.id.desc()).limit(limit).all()
     return [
         {
@@ -1366,7 +1364,9 @@ def list_events(request: Request, device_id: str | None = None, limit: int = 100
             "idempotency_key": e.idempotency_key,
             "event_type": e.event_type,
             "target": e.target,
-            "detail": json.loads(e.detail_json or "{}"),
+            "child_id": e.child_id,
+            "policy_id": e.policy_id,
+            "detail": {"duration_sec": e.duration_sec},
             "occurred_at": e.occurred_at.isoformat() if e.occurred_at else None,
         }
         for e in rows

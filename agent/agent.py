@@ -22,6 +22,7 @@ import uuid
 
 from app_blocker import AppBlocker
 from block_notice import BlockNotifier, start_sinkhole
+from usage_tracker import UsageTracker
 import secure_link
 from dns_proxy import LocalDNSProxy
 from categorizer import DomainCategorizer
@@ -116,6 +117,16 @@ def service_idle_seconds(state_ref: dict) -> float:
         if session_id == console_session_id() and time.monotonic() - at <= TRAY_STALE_SEC:
             return idle
     return 0.0  # tray bị tắt thì vẫn tính giờ
+
+
+def foreground_app(state_ref: dict) -> str:
+    report = state_ref.get("tray_app")
+    if not report:
+        return ""
+    app, session_id, at = report
+    fresh: bool = time.monotonic() - at <= TRAY_STALE_SEC
+    on_console: bool = not SERVICE_MODE or session_id == console_session_id()
+    return app if fresh and on_console else ""
 
 
 def console_user_is_admin() -> bool | None:
@@ -620,6 +631,7 @@ def send_access_request(server_url: str, device_id: str, token: str, request_typ
 def _normalize_learned_map(raw_map: object, blocked_names) -> dict[str, list[str]]:
     allowed = {str(n or "").strip().lower() for n in blocked_names if str(n or "").strip()}
     cleaned: dict[str, set[str]] = {}
+    allowed |= {f"{name}.exe" for name in allowed if not name.endswith(".exe")}
     if isinstance(raw_map, dict):
         for k, vals in raw_map.items():
             key = str(k or "").strip().lower()
@@ -770,6 +782,8 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     with cfg_lock:
                         state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
+                        app_name: str = str(data.get("app") or "")[:120]
+                        state_ref["tray_app"] = (app_name, int(data["session_id"]), time.monotonic())
                         if data.get("icon_visible") is True:
                             state_ref["tray_icon"] = (int(data["session_id"]), time.monotonic())
                     self.send_response(204)
@@ -788,6 +802,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     accepted: bool = kind in ("domain_query", "blocked_domain") and bool(target)
                     if accepted:
                         detail = {"source": "browser_extension", "duration_sec": 0}
+                        state_ref["extension_seen"] = time.monotonic()
                         blocked_by_extension: bool = kind == "blocked_domain" and notifier is not None
                         if blocked_by_extension:
                             notifier.mark_extension(target)
@@ -979,6 +994,9 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             return
         if ev_type == "blocked_domain":
             notifier.notify(name)
+        extension_active: bool = time.monotonic() - state_ref.get("extension_seen", float("-inf")) < 600.0
+        if ev_type == "domain_query" and extension_active:
+            return
         now: float = time.monotonic()
         with cfg_lock:
             repeated: bool = (ev_type, name) in last_dns_event and now - last_dns_event[(ev_type, name)] < 60.0
@@ -1083,6 +1101,10 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     def on_app_blocked(decision, terminated: bool) -> None:
         proc_key = (decision.process_name or "").strip().lower()
+        shown_name = decision.process_name
+        if decision.original_name:
+            shown_name = f"{decision.process_name} (chính là {decision.original_name} đã đổi tên)"
+            proc_key = decision.original_name
         with cfg_lock:
             app_reasons = cfg.get("app_reasons") if isinstance(cfg.get("app_reasons"), dict) else {}
             custom_reason = (
@@ -1092,13 +1114,13 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             state_ref.setdefault("pending_notifications", []).append({
                 "id": f"appblock-{decision.pid}-{int(time.time())}",
                 "title": "Ứng dụng tạm dừng theo luật gia đình",
-                "message": f"Ứng dụng: {decision.process_name}\nLý do: {custom_reason or decision.reason}",
+                "message": f"Ứng dụng: {shown_name}\nLý do: {custom_reason or decision.reason}",
                 "reason": custom_reason or decision.reason,
             })
         reason_text = custom_reason or decision.reason
         title = "Ứng dụng tạm dừng theo luật gia đình"
         msg = (
-            f"Ứng dụng: {decision.process_name}\n"
+            f"Ứng dụng: {shown_name}\n"
             f"Lý do: {reason_text}\n"
             f"Nguồn luật: {decision.policy_source}\n"
             f"Trạng thái: {'Đã dừng' if terminated else 'Không dừng được'}"
@@ -1247,6 +1269,13 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     threading.Thread(target=heartbeat_worker, daemon=True).start()
     threading.Thread(target=event_sender_worker, daemon=True).start()
 
+    def emit_usage(event_type: str, app: str, duration: int) -> None:
+        with cfg_lock:
+            enqueue_event(event_type, app, duration)
+
+    usage = UsageTracker(emit_usage)
+    lock_reported: str = ""
+
     last_tick = time.monotonic()
     grace_started_mono: float | None = None
     warned_marks: set[int] = set()
@@ -1310,6 +1339,13 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 policy_source=policy_source,
             )
             blocker_results = app_blocker.enforce_once(notify_callback=on_app_blocked)
+            learned_now = app_blocker.learned_as_lists()
+            with cfg_lock:
+                if cfg.get("learned_app_map") != learned_now:
+                    cfg["learned_app_map"] = learned_now
+                    flush_config_locked()
+
+            usage.update("" if is_idle else foreground_app(state_ref), elapsed)
 
             schedule_ok = is_allowed_by_schedule(schedule_7x48)
             if limit_sec != last_limit_sec:
@@ -1330,6 +1366,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         title = f"Sắp hết giờ sử dụng (còn {_format_warn_label(mark)})"
                         msg = f"Hạn mức hôm nay còn khoảng {max(1, remaining_sec)} giây."
                         warn_to_show = (mark, title, msg)
+                        with cfg_lock:
+                            enqueue_event("quota_warning", f"Còn {_format_warn_label(mark)}", max(0, remaining_sec))
                         break
             elif force_locked or not schedule_ok or used_seconds >= limit_sec:
                 if grace_started_mono is None and not force_locked and schedule_ok:
@@ -1339,6 +1377,19 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     if os.name == "nt" and (now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= LOCK_COOLDOWN_SEC):
                         state_ref["last_lock_mono"] = now_mono
                         do_lock_ws = True
+
+            lock_reason: str = ""
+            if do_lock_apps:
+                if force_locked:
+                    lock_reason = "Ba mẹ khóa máy"
+                elif not schedule_ok:
+                    lock_reason = "Ngoài khung giờ cho phép"
+                else:
+                    lock_reason = "Hết hạn mức trong ngày"
+            if lock_reason and lock_reason != lock_reported:
+                with cfg_lock:
+                    enqueue_event("locked", lock_reason)
+            lock_reported = lock_reason
 
             if warn_to_show is not None:
                 mark, title, msg = warn_to_show

@@ -32,6 +32,58 @@ def format_hms(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{r:02d}"
 
 
+def process_name(pid: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        found = kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size))
+        return os.path.basename(buffer.value).lower() if found else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def foreground_app() -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, callback_type, wintypes.LPARAM]
+    window = user32.GetForegroundWindow()
+    if not window:
+        return ""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    name = process_name(pid.value)
+    if name != "applicationframehost.exe":
+        return name
+    hosted: list[str] = []
+
+    def collect_child(child, _param) -> bool:
+        child_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(child, ctypes.byref(child_pid))
+        child_name = process_name(child_pid.value) if child_pid.value != pid.value else ""
+        if child_name:
+            hosted.append(child_name)
+        return True
+
+    user32.EnumChildWindows(window, callback_type(collect_child), 0)
+    return hosted[0] if hosted else name
+
+
 def report_activity_loop(icon_is_visible):
     """Gui thoi gian khong thao tac cho agent (service khong tu do duoc)."""
     import ctypes
@@ -48,7 +100,7 @@ def report_activity_loop(icon_is_visible):
             idle = ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
             req = urllib.request.Request(
                 f"{LOCAL_AGENT_API}/user-activity",
-                data=json.dumps({"idle_sec": idle, "session_id": sid.value, "icon_visible": icon_is_visible()}).encode("utf-8"),
+                data=json.dumps({"idle_sec": idle, "session_id": sid.value, "icon_visible": icon_is_visible(), "app": foreground_app()}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
             urllib.request.urlopen(req, timeout=2).close()

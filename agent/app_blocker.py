@@ -1,6 +1,6 @@
 from dataclasses import dataclass
+import ctypes
 import hashlib
-import json
 import os
 import subprocess
 import time
@@ -34,6 +34,7 @@ class BlockDecision:
     reason: str
     matched_by: str
     policy_source: str
+    original_name: str = ""
 
 
 @dataclass
@@ -47,6 +48,44 @@ def _norm_exe(name: str) -> str:
     if not n:
         return ""
     return n if n.endswith(".exe") else f"{n}.exe"
+
+
+def _known_paths(exe: str) -> list[str]:
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    paths = [os.path.join(windir, folder, exe) for folder in ("System32", "SysWOW64", "")]
+    if os.name == "nt":
+        import winreg
+
+        key_name = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe
+        for flag in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_name, 0, winreg.KEY_READ | flag) as key:
+                    paths.append(os.path.expandvars(str(winreg.QueryValueEx(key, "")[0]).strip('"')))
+            except OSError:
+                pass
+    return paths
+
+
+def _process_path(pid: int) -> str:
+    if os.name != "nt":
+        return ""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        found = kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size))
+        return buffer.value if found else ""
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _sha256_file(path: str) -> str:
@@ -75,7 +114,8 @@ class AppBlocker:
         self.policy_source = policy_source
         self.cooldown_sec = max(1.0, float(cooldown_sec))
         self._last_notify: dict[str, float] = {}
-        self._hash_cache: dict[tuple[int, str], str] = {}
+        self._hash_cache: dict[tuple[str, int, int], str] = {}
+        self._known_scan: dict[str, float] = {}
         self.blocked_names: set[str] = set()
         self.blocked_sha256: set[str] = set()
         self.allowed_sha256: set[str] = set()
@@ -114,44 +154,50 @@ class AppBlocker:
             hs = {str(h).strip().lower() for h in (vals or []) if str(h).strip()}
             if hs:
                 cleaned_map[exe] = hs
+        for exe, hashes in self.learned_map.items():
+            if exe in self.blocked_names:
+                cleaned_map.setdefault(exe, set()).update(hashes)
         self.learned_map = cleaned_map
+
+    def _hash_of(self, path: str) -> str:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return ""
+        key = (path, info.st_mtime_ns, info.st_size)
+        digest = self._hash_cache.get(key)
+        if digest is None:
+            digest = _sha256_file(path)
+            self._hash_cache[key] = digest
+        return digest
+
+    def _learn(self, exe: str, path: str) -> None:
+        digest = self._hash_of(path) if path else ""
+        if digest:
+            self.learned_map.setdefault(exe, set()).add(digest)
+
+    def learn_known_files(self) -> None:
+        now = time.monotonic()
+        for exe in self.blocked_names:
+            recent = exe in self._known_scan and now - self._known_scan[exe] < 300.0
+            if recent:
+                continue
+            self._known_scan[exe] = now
+            for path in _known_paths(exe):
+                self._learn(exe, path)
+
+    def learned_as_lists(self) -> dict[str, list[str]]:
+        return {exe: sorted(hashes) for exe, hashes in sorted(self.learned_map.items()) if hashes}
+
+    def _original_of(self, digest: str) -> str:
+        for exe, hashes in self.learned_map.items():
+            if digest in hashes:
+                return exe
+        return ""
 
     def _list_processes(self, need_path: bool = False) -> list[tuple[int, str, str]]:
         if os.name != "nt":
             return []
-
-        if need_path:
-            try:
-                cmd = (
-                    "Get-CimInstance Win32_Process | "
-                    "Select-Object ProcessId, Name, ExecutablePath | "
-                    "ConvertTo-Json -Compress"
-                )
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", cmd],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                raw = (proc.stdout or "").strip()
-                if raw:
-                    data = json.loads(raw)
-                    if isinstance(data, dict):
-                        data = [data]
-                    result: list[tuple[int, str, str]] = []
-                    for item in data:
-                        try:
-                            pid = int(item.get("ProcessId") or 0)
-                        except (TypeError, ValueError):
-                            continue
-                        exe = (item.get("Name") or "").strip().lower()
-                        path = (item.get("ExecutablePath") or "").strip()
-                        if exe and pid > 4 and exe not in EXEMPT_NAMES:
-                            result.append((pid, exe, path))
-                    if result:
-                        return result
-            except Exception:
-                pass
 
         try:
             proc = subprocess.run(
@@ -173,7 +219,7 @@ class AppBlocker:
             except ValueError:
                 continue
             if exe and pid > 4 and exe not in EXEMPT_NAMES:
-                result.append((pid, exe, ""))
+                result.append((pid, exe, _process_path(pid) if need_path else ""))
         return result
 
     def _kill_pid(self, pid: int) -> bool:
@@ -194,33 +240,33 @@ class AppBlocker:
         self,
         notify_callback: Callable[[BlockDecision, bool], None] | None = None,
     ) -> list[BlockActionResult]:
-        learned_hashes = {h for hs in self.learned_map.values() for h in hs}
-        if not self.blocked_names and not self.blocked_sha256 and not learned_hashes:
+        if not self.blocked_names and not self.blocked_sha256:
             return []
 
-        need_path = bool(self.blocked_sha256 or learned_hashes)
-        procs = self._list_processes(need_path=need_path)
-        alive_keys = {(pid, path) for pid, _, path in procs if path}
-        if len(self._hash_cache) > 512:
-            self._hash_cache = {k: v for k, v in self._hash_cache.items() if k in alive_keys}
+        self.learn_known_files()
+        procs = self._list_processes(need_path=True)
+        for _, exe, exe_path in procs:
+            if exe in self.blocked_names:
+                self._learn(exe, exe_path)
+        learned_hashes = {h for hs in self.learned_map.values() for h in hs}
+        if len(self._hash_cache) > 2048:
+            self._hash_cache.clear()
 
         now = time.monotonic()
         results: list[BlockActionResult] = []
         for pid, exe, exe_path in procs:
             matched_by = ""
+            original = ""
             if exe in self.blocked_names:
                 matched_by = "name"
-            if not matched_by and need_path and exe_path:
-                cache_key = (pid, exe_path)
-                digest = self._hash_cache.get(cache_key)
-                if digest is None:
-                    digest = _sha256_file(exe_path)
-                    self._hash_cache[cache_key] = digest
+            if not matched_by and exe_path:
+                digest = self._hash_of(exe_path)
                 if digest and digest not in self.allowed_sha256:
                     if digest in self.blocked_sha256:
                         matched_by = "sha256"
                     elif digest in learned_hashes:
                         matched_by = "learned_sha256"
+                        original = self._original_of(digest)
             if not matched_by:
                 continue
 
@@ -231,6 +277,7 @@ class AppBlocker:
                 reason="Ứng dụng nằm trong danh sách chặn của phụ huynh",
                 matched_by=matched_by,
                 policy_source=self.policy_source,
+                original_name=original,
             )
             results.append(BlockActionResult(decision=decision, terminated=terminated))
 

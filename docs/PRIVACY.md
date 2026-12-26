@@ -14,8 +14,8 @@ Nguyên tắc: chỉ thu siêu dữ liệu sử dụng. Không thu URL đầy đ
 | Tên máy, ID thiết bị, hệ điều hành, phiên bản agent | Nhận ra đúng máy, kiểm tra tương thích | Đến khi xóa thủ công (gỡ thiết bị chỉ thu hồi token) | Phụ huynh, trẻ |
 | Trạng thái kết nối, lần liên lạc cuối, thời gian đã dùng | Áp hạn mức, hiển thị máy đang bật | Bị ghi đè mỗi nhịp tim | Phụ huynh, trẻ |
 | Tài khoản Windows có quyền admin hay không (có/không) | Cảnh báo agent có thể bị tắt | Bị ghi đè mỗi nhịp tim | Phụ huynh |
-| Sự kiện: thời điểm, loại, tên ứng dụng hoặc tên miền cấp hai, thời lượng, phiên bản chính sách | Báo cáo cho phụ huynh và trẻ | 90 ngày, tự xóa | Phụ huynh, trẻ |
-| Sự kiện chỉnh đồng hồ, chính sách bị sửa | Phát hiện can thiệp | 90 ngày, tự xóa | Phụ huynh, trẻ |
+| Sự kiện: thời điểm (ts), mã thiết bị, mã trẻ, loại, đối tượng (tên ứng dụng đang ở cửa sổ trước hoặc tên miền cấp hai), thời lượng, phiên bản chính sách | Báo cáo cho phụ huynh và trẻ | 90 ngày, tự xóa | Phụ huynh, trẻ |
+| Cảnh báo chỉnh đồng hồ, chính sách bị sửa (ghi trong nhật ký kiểm toán) | Phát hiện can thiệp | Không tự xóa | Phụ huynh, trẻ |
 | Yêu cầu của trẻ: loại, đối tượng, lý do, quyết định, ghi chú | Trẻ có tiếng nói (NT3) | 90 ngày, tự xóa | Phụ huynh, trẻ |
 | Chính sách: hạn mức, lịch, danh sách chặn, lý do | Áp quy tắc và giải thích cho trẻ (NT4) | Đến khi phụ huynh thay đổi | Phụ huynh, trẻ |
 | Nhật ký kiểm toán: ai, lúc nào, địa chỉ IP, giá trị cũ và mới | Minh bạch hai chiều, chống chối bỏ (NT5) | Không tự xóa (chỉ ghi thêm) | Phụ huynh, trẻ |
@@ -29,6 +29,7 @@ Nguyên tắc: chỉ thu siêu dữ liệu sử dụng. Không thu URL đầy đ
 | Tệp | Nội dung | Ai đọc được |
 |---|---|---|
 | `data\config.json` | Token, chính sách, số phút đã dùng, sự kiện chờ gửi | SYSTEM, Administrators |
+| Mã băm SHA-256 của tệp chương trình bị chặn (trong `data\config.json`) | Nhận ra ứng dụng bị đổi tên | SYSTEM, Administrators |
 | `agent.log` | Trạng thái kết nối, ứng dụng bị chặn kèm lý do, cảnh báo | Mọi tài khoản trên máy; đổi tệp khi quá 5 MB, không tự xóa theo ngày |
 | `%LOCALAPPDATA%\OGK\tray.log` | Lỗi của biểu tượng khay | Tài khoản đang dùng |
 

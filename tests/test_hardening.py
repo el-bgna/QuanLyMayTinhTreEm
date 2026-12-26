@@ -187,7 +187,8 @@ beat = client.post("/heartbeat", json={"device_id": device["device_id"]}, header
 check("heartbeat tra gio va mui gio cua server", "server_time_utc" in beat and isinstance(beat["utc_offset_min"], int))
 client.post("/events", json={"device_id": device["device_id"], "events": [{"idempotency_key": "clock-1", "event_type": "clock_tamper_detected", "target": "dong ho bi chinh lui 180 phut", "occurred_at": datetime.now(timezone.utc).isoformat()}]}, headers=bearer)
 types = [event["event_type"] for event in client.get("/events", params={"parent_email": "me@example.com", "device_id": device["device_id"]}, headers=headers).json()]
-check("su kien chinh dong ho duoc luu", "clock_tamper_detected" in types)
+audit_actions = [row[0] for row in raw("SELECT action FROM audit_logs")]
+check("su kien chinh dong ho duoc ghi vao nhat ky", "clock_tamper_detected" in audit_actions and "clock_tamper_detected" not in types)
 
 from server import models
 from server.database import SessionLocal
