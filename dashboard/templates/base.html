@@ -17,6 +17,7 @@
       <a href="/dashboard">Phụ huynh</a>
       <a href="/child-view">Góc của em (Minh bạch)</a>
       <form action="/logout" method="post" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="nav-logout">Đăng xuất</button>
       </form>
     </div>

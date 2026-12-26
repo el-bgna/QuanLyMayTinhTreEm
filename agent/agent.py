@@ -4,6 +4,7 @@ import ctypes
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -17,14 +18,22 @@ import sys
 import threading
 import time
 import urllib.error
-from urllib.parse import urlencode
 import urllib.request
 import uuid
 
 from app_blocker import AppBlocker
+from block_notice import BlockNotifier, start_sinkhole
+from usage_tracker import UsageTracker
+import secure_link
 from dns_proxy import LocalDNSProxy
+<<<<<<< HEAD
 from categorizer import DomainCategorizer
 from tray_launcher import start_tray_watchdog
+=======
+from categorizer import DomainCategorizer, is_always_allowed
+from tray_launcher import start_tray_watchdog
+from trusted_clock import TrustedClock
+>>>>>>> final_final
 
 try:
     import websocket
@@ -37,7 +46,8 @@ except ImportError:
     winreg = None
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
+DATA_DIR = BASE_DIR / "data"  # trình cài đặt tạo thư mục này với ACL chỉ SYSTEM/Administrators
+CONFIG_PATH = (DATA_DIR if DATA_DIR.is_dir() else BASE_DIR) / "config.json"
 DNS_BACKUP_PATH = BASE_DIR / f"dns_backup_{os.getpid()}.json"
 HOSTS_PATH = Path(r"C:\Windows\System32\drivers\etc\hosts")
 HOSTS_MARKER_START = "# >>> OGK-AGENT BLOCK START >>>"
@@ -47,8 +57,13 @@ IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
 WARN_THRESHOLDS_SEC = (600, 300, 60)
 GRACE_PERIOD_SEC = 60.0
+NOTICE_BEFORE_LOCK_SEC = 15.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
+<<<<<<< HEAD
+=======
+LOCAL_TOKEN_NAME = "local_token"
+>>>>>>> final_final
 SERVICE_MODE = False  # agent_service.py đặt thành True
 TRAY_STALE_SEC = 10
 STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
@@ -115,6 +130,58 @@ def service_idle_seconds(state_ref: dict) -> float:
     return 0.0  # tray bị tắt thì vẫn tính giờ
 
 
+<<<<<<< HEAD
+=======
+def foreground_app(state_ref: dict) -> str:
+    report = state_ref.get("tray_app")
+    if not report:
+        return ""
+    app, session_id, at = report
+    fresh: bool = time.monotonic() - at <= TRAY_STALE_SEC
+    on_console: bool = not SERVICE_MODE or session_id == console_session_id()
+    return app if fresh and on_console else ""
+
+
+def console_user_is_admin() -> bool | None:
+    """Tài khoản đang dùng máy có thuộc nhóm Administrators không. None nếu không xác định được."""
+    if os.name != "nt" or not SERVICE_MODE or not console_has_user():
+        return None
+    try:
+        import win32security
+        import win32ts
+
+        token = win32ts.WTSQueryUserToken(console_session_id())
+        elevation_type = win32security.GetTokenInformation(token, win32security.TokenElevationType)
+        if elevation_type != 1:  # 1 = TokenElevationTypeDefault
+            return True  # UAC tách token: đây là tài khoản quản trị
+        admin_sid = win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid)
+        check_token = win32security.DuplicateToken(token, win32security.SecurityIdentification)
+        return bool(win32security.CheckTokenMembership(check_token, admin_sid))
+    except Exception as exc:
+        safe_log(f"[agent] Khong kiem tra duoc quyen tai khoan: {exc}")
+        return None
+
+
+def session_is_locked() -> bool:
+    """F1: True khi man hinh console dang khoa (Win+L), de ngung tinh gio ngay."""
+    if os.name != "nt":
+        return False
+    try:
+        wts = ctypes.windll.wtsapi32
+        buf, size = ctypes.c_void_p(), ctypes.c_ulong()
+        # 25 = WTSSessionInfoEx; SessionFlags o offset 16, 0 = dang khoa
+        if not wts.WTSQuerySessionInformationW(None, console_session_id(), 25, ctypes.byref(buf), ctypes.byref(size)):
+            return False
+        try:
+            return size.value >= 20 and ctypes.c_long.from_address(buf.value + 16).value == 0
+        finally:
+            wts.WTSFreeMemory(buf)
+    except Exception as exc:
+        safe_log(f"[agent] Khong doc duoc trang thai khoa: {exc}")
+        return False
+
+
+>>>>>>> final_final
 def lock_screen() -> None:
     try:
         if SERVICE_MODE:
@@ -123,16 +190,28 @@ def lock_screen() -> None:
             subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
     except Exception as exc:
         safe_log(f"[agent] Khong khoa duoc man hinh: {exc}")
+<<<<<<< HEAD
+=======
+
+
+CLOCK: TrustedClock | None = None
+
+
+def local_now() -> datetime:
+    return CLOCK.local_now() if CLOCK else datetime.now()
+>>>>>>> final_final
 
 
 def utcnow_iso() -> str:
+    if CLOCK:
+        return datetime.fromtimestamp(CLOCK.now_utc(), timezone.utc).isoformat()
     return datetime.now(timezone.utc).isoformat()
 
 
 def is_allowed_by_schedule(schedule_7x48, now_dt=None):
     if not isinstance(schedule_7x48, dict) or not schedule_7x48:
         return True
-    dt = now_dt or datetime.now()
+    dt = now_dt or local_now()
     slots = schedule_7x48.get(str(dt.weekday()))
     if not isinstance(slots, list) or len(slots) != 48:
         return True
@@ -141,7 +220,7 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
 
 
 def today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return local_now().strftime("%Y-%m-%d")
 
 
 def load_config() -> dict:
@@ -193,7 +272,7 @@ def _dns_selftest(host: str = "127.0.0.1", port: int = 53) -> bool:
     for _ in range(3):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.settimeout(1.0)
+                s.settimeout(3.0)  # proxy can toi 1.6s khi DNS phia tren cham
                 s.sendto(pkt, (host, port))
                 data, _ = s.recvfrom(512)
                 if len(data) >= 12:
@@ -311,11 +390,37 @@ def api_request(url: str, method: str = "GET", payload: dict | None = None, toke
     req.add_header("Accept", "application/json")
     if payload is not None:
         req.add_header("Content-Type", "application/json")
-    if token:
-        req.add_header("Authorization", f"Bearer {token.strip()}")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    session = token if isinstance(token, secure_link.DeviceSession) else None
+    bearer = session.access() if session else token
+    if bearer:
+        req.add_header("Authorization", f"Bearer {bearer.strip()}")
+    try:
+        with secure_link.open_url(req, timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        can_retry: bool = session is not None and exc.code == 401
+        if not can_retry:
+            raise
+        session.refresh(bearer)
+        req.add_header("Authorization", f"Bearer {session.access()}")
+        with secure_link.open_url(req, timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    return json.loads(raw) if raw else {}
+
+
+def device_fingerprint() -> str:
+    """Ma bam dinh danh may (MachineGuid cua Windows), khong gui gia tri goc."""
+    raw: str = ""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                                0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                raw = str(winreg.QueryValueEx(key, "MachineGuid")[0])
+        except OSError as exc:
+            safe_log(f"[agent] Khong doc duoc MachineGuid: {exc}")
+    raw = raw or f"{uuid.getnode()}-{socket.gethostname()}"
+    return hashlib.sha256(f"ogk-device:{raw}".encode("utf-8")).hexdigest()
 
 
 def enroll_device(server_url: str, enroll_code: str) -> dict:
@@ -327,6 +432,7 @@ def enroll_device(server_url: str, enroll_code: str) -> dict:
             "hostname": socket.gethostname() or "win11-client",
             "os_version": f"{platform.system()} {platform.release()}",
             "agent_version": "0.3.4",
+            "fingerprint": device_fingerprint(),
         },
         timeout=8.0,
     )
@@ -364,7 +470,8 @@ def verify_and_accept_policy(policy: dict, device_id: str, current_version: int,
 class AgentWSClient:
     def __init__(self, server_url: str, device_id: str, token: str, on_cmd):
         ws_base = server_url.replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
-        self.url = f"{ws_base}/ws/agent/{device_id}?{urlencode({'token': token})}"
+        self.url = f"{ws_base}/ws/agent/{device_id}"
+        self.session = token
         self.device_id = device_id
         self.on_cmd = on_cmd
         self._stop = threading.Event()
@@ -400,9 +507,10 @@ class AgentWSClient:
         delay = 1.0
         while not self._stop.is_set():
             try:
-                ws = websocket.WebSocketApp(self.url, on_message=self._on_message)
+                headers = [f"Authorization: Bearer {self.session.access()}"]
+                ws = websocket.WebSocketApp(self.url, header=headers, on_message=self._on_message)
                 self._ws = ws
-                ws.run_forever(ping_interval=15, ping_timeout=10)
+                ws.run_forever(ping_interval=15, ping_timeout=10, sslopt={"context": secure_link.ssl_context()})
             except Exception:
                 pass
             finally:
@@ -470,7 +578,7 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
     global _LAST_HOSTS_SIGNATURE
     if os.name != "nt" or not HOSTS_PATH.exists():
         return False
-    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d)}))
+    domains = tuple(sorted({_normalize_domain(d) for d in blocked_domains if _normalize_domain(d) and not is_always_allowed(_normalize_domain(d))}))
     if not force and domains == _LAST_HOSTS_SIGNATURE:
         return True
     try:
@@ -521,6 +629,12 @@ def show_transparent_block_popup(title: str, message: str, key: str = "") -> Non
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def apps_to_close(apps: list[str], allowed_names: list[str]) -> list[str]:
+    """Ung dung trong danh sach cho phep khong bi dong khi het gio."""
+    allowed = {str(a).strip().lower().removesuffix(".exe") for a in allowed_names}
+    return [a for a in apps if a.lower().removesuffix(".exe") not in allowed]
+
+
 def enforce_blocked_apps_legacy(blocked_apps: list[str]) -> list[str]:
     if os.name != "nt" or not blocked_apps:
         return []
@@ -563,6 +677,7 @@ def send_access_request(server_url: str, device_id: str, token: str, request_typ
 def _normalize_learned_map(raw_map: object, blocked_names) -> dict[str, list[str]]:
     allowed = {str(n or "").strip().lower() for n in blocked_names if str(n or "").strip()}
     cleaned: dict[str, set[str]] = {}
+    allowed |= {f"{name}.exe" for name in allowed if not name.endswith(".exe")}
     if isinstance(raw_map, dict):
         for k, vals in raw_map.items():
             key = str(k or "").strip().lower()
@@ -577,13 +692,37 @@ def _format_warn_label(mark_sec: int) -> str:
     return f"{mark_sec // 60} phút" if mark_sec >= 60 and mark_sec % 60 == 0 else f"{mark_sec} giây"
 
 
+def startup_notice(instance: str) -> dict:
+    return {
+        "id": f"start-{instance}",
+        "title": "Đồng hành cùng em đã khởi động",
+        "message": "Máy này đang áp dụng quy tắc của gia đình. Bấm biểu tượng ở khay hệ thống để xem chi tiết.",
+    }
+
+
 class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
+<<<<<<< HEAD
 def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
+=======
+def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None, notifier=None) -> ThreadingLocalHTTPServer:
+    # Token cuc bo: doi moi moi lan service khoi dong, chi tray doc tu thu muc cai dat
+    local_token: str = secrets.token_hex(32)
+    try:
+        (BASE_DIR / LOCAL_TOKEN_NAME).write_text(local_token, encoding="ascii")
+    except OSError as exc:
+        safe_log(f"[agent] KHONG ghi duoc token cuc bo: {exc}")
+    greeted_trays: set[str] = set()
+
+>>>>>>> final_final
     class LocalHandler(BaseHTTPRequestHandler):
+        def _has_local_token(self) -> bool:
+            sent: str = self.headers.get("X-OGK-Token") or ""
+            return hmac.compare_digest(sent.encode("utf-8"), local_token.encode("ascii"))
+
         def log_message(self, format, *args):
             pass
 
@@ -611,11 +750,15 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             dom_reasons = pol_obj.get("domain_reasons")
                         payload = {
                             "ok": True,
-                            "serverUrl": str(cfg.get("server_url") or server_url).rstrip("/"),
                             "deviceId": str(cfg.get("device_id") or device_id),
-                            "deviceToken": str(cfg.get("device_token") or token),
                             "enabled": True,
+<<<<<<< HEAD
                             "blockedDomains": list(pol_obj.get("blocked_domains") or []),
+=======
+                            "blockedDomains": [d for d in (pol_obj.get("blocked_domains") or []) if not is_always_allowed(d)] + category_blocked_domains(
+                                bool(pol_obj.get("category_block_enabled", True))
+                            ),
+>>>>>>> final_final
                             "domainReasons": dom_reasons,
                         }
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -640,8 +783,15 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                         limit_min = int(policy_obj.get("daily_limit_minutes", 120))
                         used_sec = int(cfg.get("used_seconds", 0))
                         rem_sec = max(0, limit_min * 60 - used_sec)
-                        pending_notifs = list(state_ref.get("pending_notifications", []))
-                        state_ref["pending_notifications"] = []
+                        is_tray: bool = self.headers.get("X-OGK-Tray") == "1" and self._has_local_token()
+                        instance: str = (self.headers.get("X-OGK-Tray-Instance") or "")[:64]
+                        if is_tray and instance and instance not in greeted_trays:
+                            greeted_trays.add(instance)
+                            state_ref.setdefault("pending_notifications", []).append(startup_notice(instance))
+                        pending_notifs = []
+                        if is_tray:
+                            pending_notifs = list(state_ref.get("pending_notifications", []))
+                            state_ref["pending_notifications"] = []
                         remote = state_ref.get("remote_summary") if isinstance(state_ref.get("remote_summary"), dict) else {}
                         stats = remote.get("stats") if isinstance(remote.get("stats"), dict) else {}
                         blocked_summary = stats.get("blocked_summary") if isinstance(stats.get("blocked_summary"), dict) else {}
@@ -702,7 +852,11 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
         def do_POST(self):
             try:
                 if self.path == "/user-activity":
+<<<<<<< HEAD
                     if self.headers.get("Origin"):  # chỉ nhận từ tray, không nhận từ trang web
+=======
+                    if self.headers.get("Origin") or not self._has_local_token():  # chỉ nhận từ tray
+>>>>>>> final_final
                         self.send_response(403)
                         self.end_headers()
                         return
@@ -710,9 +864,41 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     with cfg_lock:
                         state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
+<<<<<<< HEAD
                     self.send_response(204)
                     self.end_headers()
                     return
+=======
+                        app_name: str = str(data.get("app") or "")[:120]
+                        state_ref["tray_app"] = (app_name, int(data["session_id"]), time.monotonic())
+                        if data.get("icon_visible") is True:
+                            state_ref["tray_icon"] = (int(data["session_id"]), time.monotonic())
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path == "/extension-event":
+                    from_extension: bool = self.headers.get("Origin", "").startswith("chrome-extension://")
+                    if not from_extension:
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    length = min(int(self.headers.get("Content-Length", 0)), 4096)
+                    data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                    kind = str(data.get("event_type") or "")
+                    target = _normalize_domain(str(data.get("target") or ""))[:120]
+                    accepted: bool = kind in ("domain_query", "blocked_domain") and bool(target)
+                    if accepted:
+                        detail = {"source": "browser_extension", "duration_sec": 0}
+                        state_ref["extension_seen"] = time.monotonic()
+                        blocked_by_extension: bool = kind == "blocked_domain" and notifier is not None
+                        if blocked_by_extension:
+                            notifier.mark_extension(target)
+                        with cfg_lock:
+                            enqueue_event_fn(kind, target, detail=detail)
+                    self.send_response(204 if accepted else 400)
+                    self.end_headers()
+                    return
+>>>>>>> final_final
                 if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -747,6 +933,24 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
     return server
 
 
+def enrollment_still_valid(server_url: str, cfg: dict) -> bool:
+    enrolled: bool = bool(cfg.get("refresh_token")) and bool(cfg.get("device_id"))
+    if not enrolled:
+        return False
+    session = secure_link.DeviceSession(server_url, cfg["device_id"], cfg, save_config)
+    try:
+        session.refresh(str(cfg.get("access_token") or ""))
+    except urllib.error.HTTPError as exc:
+        rejected: bool = exc.code in (401, 403, 404)
+        if rejected:
+            print("May nay da bi go khoi tai khoan phu huynh. Can ghep doi lai.")
+            return False
+        print(f"Server tra loi loi {exc.code}, giu nguyen ghep doi cu.")
+    except Exception as exc:
+        print(f"Khong kiem tra duoc voi server ({exc}). Giu nguyen ghep doi cu.")
+    return True
+
+
 def main(argv: list[str] | None = None, stop_event: threading.Event | None = None) -> None:
     parser = argparse.ArgumentParser(description="OGK Windows Client Agent")
     parser.add_argument("--server", default=os.getenv("OGK_SERVER_URL", ""))
@@ -758,21 +962,30 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     parser.add_argument("--capture-dns", action="store_true")
     parser.add_argument("--no-capture-dns", action="store_true")
     parser.add_argument("--enroll-only", action="store_true")
+    parser.add_argument("--check-enrollment", action="store_true")
     args = parser.parse_args(argv)
+    stop_event = stop_event or threading.Event()
 
     cleanup_stale_dns_backups()
     atexit.register(restore_system_dns)
 
     cfg = load_config()
-    server_url = (args.server or cfg.get("server_url") or "http://127.0.0.1:8000").rstrip("/")
+    server_url = (args.server or cfg.get("server_url") or "https://127.0.0.1:8000").rstrip("/")
+    secure_link.require_https(server_url)
 
-    if args.enroll_code or not cfg.get("device_token"):
+    if args.check_enrollment:
+        sys.exit(0 if enrollment_still_valid(server_url, cfg) else 1)
+
+    if args.enroll_code or not cfg.get("refresh_token"):
         code = args.enroll_code.strip() or input("Nhap ma ghep doi 8 ky tu (enroll_code): ").strip()
         res = enroll_device(server_url, code)
         cfg = {
             "server_url": server_url,
             "device_id": res["device_id"],
-            "device_token": res["device_token"],
+            "access_token": res["access_token"],
+            "refresh_token": res["refresh_token"],
+            "access_expires_at": time.time() + float(res["expires_in"]),
+            "policy_key": res["policy_key"],
             "child_name": res.get("child_name", ""),
             "policy_version": res.get("policy_version", 1),
             "policy": {"daily_limit_minutes": 120, "blocked_domains": [], "blocked_apps": [], "safesearch_enabled": True},
@@ -805,12 +1018,14 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     cfg.setdefault("learned_app_hashes", [])
     cfg.setdefault("last_bonus_epoch", 0)
 
+    global CLOCK
+    CLOCK = TrustedClock(cfg)
     current_day = today_str()
     fallback_used = cfg.get("used_seconds", 0) if cfg.get("usage_date") == current_day else 0
     cfg["used_seconds"] = int(cfg["usage_by_date"].get(current_day, fallback_used))
     cfg["usage_date"] = current_day
     device_id = cfg["device_id"]
-    token = cfg["device_token"]
+    token = secure_link.DeviceSession(server_url, device_id, cfg, save_config)
 
     if args.request_time > 0:
         send_access_request(server_url, device_id, token, "extend_time", f"+{args.request_time}m", args.reason)
@@ -831,6 +1046,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         blocked_sha256=init_pol.get("blocked_app_hashes") or [],
         learned_map=init_learned_map,
         allowed_sha256=init_pol.get("allowed_app_hashes") or [],
+        allowed_names=init_pol.get("allowed_apps") or [],
         policy_source=f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})",
     )
 
@@ -841,11 +1057,52 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             "detail": detail if detail is not None else {"duration_sec": duration_sec},
         })
 
+    last_dns_event: dict[tuple[str, str], float] = {}
+
+    def blocked_rules() -> list[str]:
+        with cfg_lock:
+            policy_obj = cfg.get("policy", {}) if isinstance(cfg.get("policy"), dict) else {}
+            custom: list[str] = list(policy_obj.get("blocked_domains") or [])
+            by_category: bool = bool(policy_obj.get("category_block_enabled", True))
+        return [d for d in custom if not is_always_allowed(d)] + category_blocked_domains(by_category)
+
+    def blocked_reasons() -> dict:
+        with cfg_lock:
+            reasons = cfg.get("domain_reasons")
+            return dict(reasons) if isinstance(reasons, dict) else {}
+
+    def push_notice(notice: dict) -> None:
+        with cfg_lock:
+            state_ref.setdefault("pending_notifications", []).append(notice)
+
+    notifier = BlockNotifier(blocked_rules, blocked_reasons, push_notice)
+
     def on_dns_event(ev_type: str, domain: str) -> None:
-        if domain.strip().lower().rstrip(".") != "example.com":
+        name: str = domain.strip().lower().rstrip(".")
+        if name == "example.com":
+            return
+        if ev_type == "blocked_domain":
+            notifier.notify(name)
+        extension_active: bool = time.monotonic() - state_ref.get("extension_seen", float("-inf")) < 600.0
+        if ev_type == "domain_query" and extension_active:
+            return
+        now: float = time.monotonic()
+        with cfg_lock:
+            repeated: bool = (ev_type, name) in last_dns_event and now - last_dns_event[(ev_type, name)] < 60.0
+            if repeated:
+                return
+            last_dns_event[(ev_type, name)] = now
+            detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
+            enqueue_event(ev_type, domain, detail=detail)
+
+    def on_blocked_visit(host: str) -> None:
+        if notifier.notify(host):
             with cfg_lock:
-                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(domain)}
-                enqueue_event(ev_type, domain, detail=detail)
+                detail = {"duration_sec": 0, "category": dns_proxy.categorizer.classify(host)}
+                enqueue_event("blocked_domain", host, detail=detail)
+
+    if os.name == "nt":
+        start_sinkhole(on_blocked_visit, safe_log)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
     dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
@@ -854,8 +1111,21 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     if bool(args.capture_dns) and not bool(args.no_capture_dns):
         disable_browser_doh_policies()
+<<<<<<< HEAD
         if _dns_selftest("127.0.0.1", 53):
             apply_system_dns_capture("127.0.0.1")
+=======
+        def capture_dns_worker() -> None:
+            # Service co the khoi dong truoc khi co mang: thu lai cho den khi duoc
+            while not stop_event.is_set():
+                if _dns_selftest("127.0.0.1", 53) and apply_system_dns_capture("127.0.0.1"):
+                    safe_log("[agent] Da chuyen DNS he thong ve 127.0.0.1")
+                    return
+                safe_log("[agent] CANH BAO: chua chuyen duoc DNS (mang / quyen Admin / cong 53), thu lai sau 30s")
+                stop_event.wait(30)
+
+        threading.Thread(target=capture_dns_worker, daemon=True).start()
+>>>>>>> final_final
 
     stop_workers = threading.Event()
     last_cfg_save_mono = time.monotonic()
@@ -897,9 +1167,12 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             elif action == "lock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = True
+<<<<<<< HEAD
                 threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
                 if os.name == "nt":
                     threading.Thread(target=lock_screen, daemon=True).start()
+=======
+>>>>>>> final_final
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
@@ -925,6 +1198,10 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     def on_app_blocked(decision, terminated: bool) -> None:
         proc_key = (decision.process_name or "").strip().lower()
+        shown_name = decision.process_name
+        if decision.original_name:
+            shown_name = f"{decision.process_name} (chính là {decision.original_name} đã đổi tên)"
+            proc_key = decision.original_name
         with cfg_lock:
             app_reasons = cfg.get("app_reasons") if isinstance(cfg.get("app_reasons"), dict) else {}
             custom_reason = (
@@ -934,13 +1211,13 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             state_ref.setdefault("pending_notifications", []).append({
                 "id": f"appblock-{decision.pid}-{int(time.time())}",
                 "title": "Ứng dụng tạm dừng theo luật gia đình",
-                "message": f"Ứng dụng: {decision.process_name}\nLý do: {custom_reason or decision.reason}",
+                "message": f"Ứng dụng: {shown_name}\nLý do: {custom_reason or decision.reason}",
                 "reason": custom_reason or decision.reason,
             })
         reason_text = custom_reason or decision.reason
         title = "Ứng dụng tạm dừng theo luật gia đình"
         msg = (
-            f"Ứng dụng: {decision.process_name}\n"
+            f"Ứng dụng: {shown_name}\n"
             f"Lý do: {reason_text}\n"
             f"Nguồn luật: {decision.policy_source}\n"
             f"Trạng thái: {'Đã dừng' if terminated else 'Không dừng được'}"
@@ -949,7 +1226,27 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         if not args.no_popup:
             show_transparent_block_popup(title, msg, key=proc_key)
 
-    local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token)
+    local_server = start_local_tray_bridge(cfg, state_ref, cfg_lock, save_config, enqueue_event, server_url, device_id, token, notifier=notifier)
+
+    def stop_without_icon() -> None:
+        safe_log("[agent] KHONG HIEN THI DUOC BIEU TUONG: agent tu dung (khong chay an).")
+        stop_workers.set()
+        try:
+            api_request(
+                f"{server_url}/heartbeat",
+                method="POST",
+                payload={"device_id": device_id, "policy_version": int(cfg.get("policy_version", 1)),
+                         "uptime_sec": int(cfg.get("used_seconds", 0)), "agent_status": "no_icon",
+                         "fingerprint": device_fingerprint()},
+                token=token,
+                timeout=2.5,
+            )
+        except Exception as exc:
+            safe_log(f"[agent] Khong bao duoc server: {exc}")
+        stop_event.set()
+
+    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log,
+                        TRAY_STALE_SEC, stop_without_icon)
 
     start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
 
@@ -990,12 +1287,17 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         "uptime_sec": used_now,
                         "agent_status": "running",
                         "is_idle": is_idle_now,
+                        "child_is_admin": console_user_is_admin(),
+                        "fingerprint": device_fingerprint(),
                     },
                     token=token,
                     timeout=2.5,
                 )
                 online = True
                 if isinstance(hb, dict):
+                    if hb.get("server_time_utc"):
+                        with cfg_lock:
+                            CLOCK.sync(str(hb["server_time_utc"]), hb.get("utc_offset_min"))
                     if hb.get("wipe_requested") and hb.get("wipe_nonce"):
                         wipe_local_data(str(hb["wipe_nonce"]))
                     if "force_locked" in hb:
@@ -1030,7 +1332,11 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     state_ref["last_summary_mono"] = time.monotonic()
                     state_ref["remote_summary"] = remote_summary
                 if isinstance(fetched_policy, dict):
+<<<<<<< HEAD
                     ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, token)
+=======
+                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, str(cfg.get("policy_key") or ""))
+>>>>>>> final_final
                     if ok_pol:
                         cfg["policy"] = fetched_policy
                         cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))
@@ -1068,8 +1374,18 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
     threading.Thread(target=heartbeat_worker, daemon=True).start()
     threading.Thread(target=event_sender_worker, daemon=True).start()
 
+    def emit_usage(event_type: str, app: str, duration: int) -> None:
+        with cfg_lock:
+            enqueue_event(event_type, app, duration)
+
+    usage = UsageTracker(emit_usage)
+    lock_reported: str = ""
+
     last_tick = time.monotonic()
     grace_started_mono: float | None = None
+    grace_reason = ""
+    relock = False
+    locked_since_notice = False
     warned_marks: set[int] = set()
     warned_day = today_str()
     last_limit_sec = int(init_pol.get("daily_limit_minutes", 120)) * 60
@@ -1084,9 +1400,16 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
             idle_sec = service_idle_seconds(state_ref) if SERVICE_MODE else get_idle_seconds()
+<<<<<<< HEAD
             is_idle = idle_sec > IDLE_LIMIT_SEC
+=======
+            is_idle = session_is_locked() or idle_sec > IDLE_LIMIT_SEC
+>>>>>>> final_final
 
             with cfg_lock:
+                for message in CLOCK.check():
+                    safe_log(f"[agent] CANH BAO THOI GIAN: {message}")
+                    enqueue_event("clock_tamper_detected", message)
                 today_key = today_str()
                 if today_key != warned_day:
                     warned_day = today_key
@@ -1109,6 +1432,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 blocked_sha256 = list(pol.get("blocked_app_hashes") or [])
                 learned_map = _normalize_learned_map(cfg.get("learned_app_map"), blocked_names)
                 allowed_sha256 = list(pol.get("allowed_app_hashes") or [])
+                allowed_names = list(pol.get("allowed_apps") or [])
                 policy_source = f"Chính sách phụ huynh (v{cfg.get('policy_version', 1)})"
 
                 limit_sec = int(pol.get("daily_limit_minutes", 120)) * 60
@@ -1126,8 +1450,16 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 learned_map=learned_map,
                 allowed_sha256=allowed_sha256,
                 policy_source=policy_source,
+                allowed_names=allowed_names,
             )
             blocker_results = app_blocker.enforce_once(notify_callback=on_app_blocked)
+            learned_now = app_blocker.learned_as_lists()
+            with cfg_lock:
+                if cfg.get("learned_app_map") != learned_now:
+                    cfg["learned_app_map"] = learned_now
+                    flush_config_locked()
+
+            usage.update("" if is_idle else foreground_app(state_ref), elapsed)
 
             schedule_ok = is_allowed_by_schedule(schedule_7x48)
             if limit_sec != last_limit_sec:
@@ -1140,23 +1472,60 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             do_lock_apps = False
             do_lock_ws = False
 
+            # Tre dang nhap lai sau khi bi khoa: phai thong bao lai truoc khi khoa tiep
+            user_active = not session_is_locked() and (not SERVICE_MODE or console_has_user())
+            if locked_since_notice and user_active and now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= 5.0:
+                grace_started_mono, locked_since_notice, relock = None, False, True
+
             if schedule_ok and used_seconds < limit_sec and not force_locked:
                 grace_started_mono = None
+                relock = locked_since_notice = False
                 for mark in WARN_THRESHOLDS_SEC:
                     if remaining_sec <= mark and mark not in warned_marks:
                         warned_marks.add(mark)
                         title = f"Sắp hết giờ sử dụng (còn {_format_warn_label(mark)})"
                         msg = f"Hạn mức hôm nay còn khoảng {max(1, remaining_sec)} giây."
                         warn_to_show = (mark, title, msg)
+                        with cfg_lock:
+                            enqueue_event("quota_warning", f"Còn {_format_warn_label(mark)}", max(0, remaining_sec))
                         break
             elif force_locked or not schedule_ok or used_seconds >= limit_sec:
-                if grace_started_mono is None and not force_locked and schedule_ok:
-                    grace_started_mono = now_mono
-                elif force_locked or not schedule_ok or (now_mono - grace_started_mono >= GRACE_PERIOD_SEC):
+                # NT4/F2: luon giai thich truoc khi khoa may va dong ung dung
+                if force_locked:
+                    why, wait = "Ba mẹ khóa máy", NOTICE_BEFORE_LOCK_SEC
+                elif not schedule_ok:
+                    why, wait = "Ngoài khung giờ cho phép", NOTICE_BEFORE_LOCK_SEC
+                else:
+                    why, wait = "Hết hạn mức trong ngày", GRACE_PERIOD_SEC
+                if relock:
+                    wait = NOTICE_BEFORE_LOCK_SEC
+                if grace_started_mono is None or why != grace_reason:
+                    locked_since_notice = False
+                    grace_started_mono, grace_reason = now_mono, why
+                    title = "Máy sắp bị khóa"
+                    msg = f"Lý do: {why}.\nSau khoảng {int(wait)} giây máy sẽ khóa và một số ứng dụng sẽ đóng. Em hãy lưu bài nhé."
+                    with cfg_lock:
+                        state_ref.setdefault("pending_notifications", []).append({"id": f"lock-{int(time.time())}", "title": title, "message": msg})
+                    if not args.no_popup:
+                        show_transparent_block_popup(title, msg, key="lock-notice")
+                elif now_mono - grace_started_mono >= wait:
                     do_lock_apps = True
                     if os.name == "nt" and (now_mono - float(state_ref.get("last_lock_mono", 0.0)) >= LOCK_COOLDOWN_SEC):
                         state_ref["last_lock_mono"] = now_mono
-                        do_lock_ws = True
+                        do_lock_ws = locked_since_notice = True
+
+            lock_reason: str = ""
+            if do_lock_apps:
+                if force_locked:
+                    lock_reason = "Ba mẹ khóa máy"
+                elif not schedule_ok:
+                    lock_reason = "Ngoài khung giờ cho phép"
+                else:
+                    lock_reason = "Hết hạn mức trong ngày"
+            if lock_reason and lock_reason != lock_reported:
+                with cfg_lock:
+                    enqueue_event("locked", lock_reason)
+            lock_reported = lock_reason
 
             if warn_to_show is not None:
                 mark, title, msg = warn_to_show
@@ -1166,7 +1535,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     show_transparent_block_popup(title, msg, key=f"warn-{mark}")
 
             if do_lock_apps:
-                enforce_blocked_apps_legacy(DEFAULT_TIMEUP_APPS)
+                enforce_blocked_apps_legacy(apps_to_close(DEFAULT_TIMEUP_APPS, allowed_names))
             if do_lock_ws:
                 threading.Thread(target=lock_screen, daemon=True).start()
 

@@ -8,6 +8,7 @@ import traceback
 import tkinter as tk
 from tkinter import messagebox
 import urllib.request
+import uuid
 import webbrowser
 
 try:
@@ -22,6 +23,15 @@ except ImportError:
     raise
 
 LOCAL_AGENT_API = "http://127.0.0.1:8765"
+TRAY_INSTANCE = uuid.uuid4().hex
+
+
+def local_token() -> str:
+    """Doc moi lan goi vi service tao token moi khi khoi dong lai."""
+    try:
+        return (Path(__file__).resolve().parent / "local_token").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
 
 
 def format_hms(sec: int) -> str:
@@ -32,7 +42,59 @@ def format_hms(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{r:02d}"
 
 
-def report_activity_loop():
+def process_name(pid: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        found = kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size))
+        return os.path.basename(buffer.value).lower() if found else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def foreground_app() -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, callback_type, wintypes.LPARAM]
+    window = user32.GetForegroundWindow()
+    if not window:
+        return ""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    name = process_name(pid.value)
+    if name != "applicationframehost.exe":
+        return name
+    hosted: list[str] = []
+
+    def collect_child(child, _param) -> bool:
+        child_pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(child, ctypes.byref(child_pid))
+        child_name = process_name(child_pid.value) if child_pid.value != pid.value else ""
+        if child_name:
+            hosted.append(child_name)
+        return True
+
+    user32.EnumChildWindows(window, callback_type(collect_child), 0)
+    return hosted[0] if hosted else name
+
+
+def report_activity_loop(icon_is_visible):
     """Gui thoi gian khong thao tac cho agent (service khong tu do duoc)."""
     import ctypes
 
@@ -48,8 +110,8 @@ def report_activity_loop():
             idle = ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
             req = urllib.request.Request(
                 f"{LOCAL_AGENT_API}/user-activity",
-                data=json.dumps({"idle_sec": idle, "session_id": sid.value}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                data=json.dumps({"idle_sec": idle, "session_id": sid.value, "icon_visible": icon_is_visible(), "app": foreground_app()}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-OGK-Token": local_token()},
             )
             urllib.request.urlopen(req, timeout=2).close()
         except Exception:
@@ -72,6 +134,7 @@ class ChildTrayApp:
             "recent_usage": [],
         }
         self.seen_notification_ids: set[str] = set()
+        self.open_popups: set[tuple[str, str]] = set()
         self.has_initial_sync = False
         self.running = True
         self.icon = None
@@ -88,6 +151,12 @@ class ChildTrayApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.device_id)
+<<<<<<< HEAD
+=======
+
+    def icon_is_visible(self) -> bool:
+        return bool(self.icon is not None and self.icon.visible)
+>>>>>>> final_final
 
     def create_icon_image(self, color="#22c55e"):
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -105,21 +174,32 @@ class ChildTrayApp:
         except Exception:
             pass
 
-        parent_win = (
-            self.active_win
-            if (self.active_win and self.active_win.winfo_exists())
-            else self.root
-        )
-        try:
-            parent_win.lift()
-            messagebox.showinfo(title, message, parent=parent_win)
-        except Exception:
+        if os.name == "nt":
+            self.show_topmost_popup(title, message)
+        else:
             messagebox.showinfo(title, message)
+
+    def show_topmost_popup(self, title: str, message: str):
+        key: tuple[str, str] = (title, message)
+        already_open: bool = key in self.open_popups
+        if already_open:
+            return
+        self.open_popups.add(key)
+        threading.Thread(target=self.run_popup, args=(title, message), daemon=True).start()
+
+    def run_popup(self, title: str, message: str):
+        import ctypes
+
+        flags: int = 0x00000040 | 0x00001000 | 0x00010000 | 0x00040000
+        try:
+            ctypes.windll.user32.MessageBoxW(None, message, title, flags)
+        finally:
+            self.open_popups.discard((title, message))
 
     def fetch_local_status(self):
         while self.running:
             try:
-                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", method="GET")
+                req = urllib.request.Request(f"{LOCAL_AGENT_API}/local-status", headers={"X-OGK-Tray": "1", "X-OGK-Token": local_token(), "X-OGK-Tray-Instance": TRAY_INSTANCE}, method="GET")
                 with urllib.request.urlopen(req, timeout=2) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
@@ -682,7 +762,7 @@ class ChildTrayApp:
     def run(self):
         t = threading.Thread(target=self.fetch_local_status, daemon=True)
         t.start()
-        threading.Thread(target=report_activity_loop, daemon=True).start()
+        threading.Thread(target=report_activity_loop, args=(self.icon_is_visible,), daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem(

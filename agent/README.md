@@ -13,7 +13,7 @@ Agent chạy dưới dạng Windows Service tên `OGKAgent`: chặn web và ứn
 
 1. Chép thư mục `agent` sang máy trẻ.
 2. Chạy `install_service.bat` và chấp nhận quyền Admin.
-3. Nhập địa chỉ server (ví dụ `http://192.168.1.10:8000`) và mã ghép đôi. Bước này được bỏ qua nếu đã có `config.json`.
+3. Nhập địa chỉ server (ví dụ `https://192.168.56.1:8000`) và mã ghép đôi. Trước đó phải chạy `start_server.bat` trên máy server một lần để có `server_cert.pem` trong thư mục `agent`.
 4. Đăng xuất rồi đăng nhập lại để tray tự chạy.
 
 Chương trình được cài vào `C:\Program Files\OGK\agent`.
@@ -51,8 +51,8 @@ Nhấn `Ctrl+C` để dừng, sau đó chạy `net start OGKAgent`. Không chạ
 
 ## 6. Cập nhật, ghép đôi lại, gỡ cài đặt
 
-- **Cập nhật code:** chạy lại `install_service.bat` từ thư mục mới. `config.json` đã cài được giữ nguyên.
-- **Ghép đôi lại:** chạy `net stop OGKAgent`, xóa `config.json` trong thư mục cài (và trong thư mục nguồn nếu có), rồi chạy lại `install_service.bat`.
+- **Cập nhật code:** chạy lại `install_service.bat` từ thư mục mới. `data\config.json` đã cài được giữ nguyên.
+- **Ghép đôi lại:** chạy `net stop OGKAgent`, xóa `data\config.json` trong thư mục cài (và trong thư mục nguồn nếu có), rồi chạy lại `install_service.bat`.
 - **Gỡ:** chạy `uninstall_service.bat`. Các mục chặn cũ có thể còn trong file hosts (giữa hai dòng `OGK-AGENT BLOCK`) và cần xóa tay.
 
 ## 7. Lỗi thường gặp
@@ -65,3 +65,8 @@ Nhấn `Ctrl+C` để dừng, sau đó chạy `net start OGKAgent`. Không chạ
 | Không chặn được web | Đóng hẳn trình duyệt rồi mở lại; tắt VPN/proxy |
 | Máy mất mạng sau khi tắt agent | `Get-NetAdapter \| Set-DnsClientServerAddress -ResetServerAddresses` (PowerShell Admin) |
 | Không thấy tray | Đăng nhập lại, hoặc chạy `pythonw "C:\Program Files\OGK\agent\tray_ui.py"` |
+
+## 8. Bảo mật cục bộ
+
+- Service tạo tệp `local_token` mới mỗi lần khởi động; tray phải gửi token này. Trẻ đọc được tệp nên đây không phải hàng rào tuyệt đối.
+- Máy đã ghép đôi từ trước cần ghép đôi lại để gắn device fingerprint.

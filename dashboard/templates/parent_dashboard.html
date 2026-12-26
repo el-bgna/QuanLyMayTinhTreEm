@@ -25,7 +25,16 @@
   {% if devices %}
   <p class="hint-text" style="margin-bottom:4px;">Thiết bị đang quản lý (bấm để chuyển, đưa ID cho phụ huynh còn lại):</p>
   {% for d in devices %}
-  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}</div>
+  <div><a href="/dashboard?device_id={{ d.device_id }}">{{ d.hostname }}</a> — <code>{{ d.device_id }}</code>{% if d.device_id == child.device_id %} (đang xem){% endif %}
+    {% if d.child_id in owner_child_ids %}
+    <form method="post" action="/devices/{{ d.device_id }}/revoke" style="display:inline;margin-left:8px;" onsubmit="return confirm('Gỡ thiết bị này? Máy sẽ phải ghép đôi lại.');">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <button type="submit">Gỡ thiết bị</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if d.child_is_admin %}<p class="error-text">⚠ Tài khoản Windows đang dùng máy {{ d.hostname }} có quyền Administrator. Hãy chuyển tài khoản của trẻ sang tài khoản thường, nếu không bé có thể tắt agent.</p>{% endif %}
+  {% if d.stopped_no_icon %}<p class="error-text">⚠ Agent trên máy {{ d.hostname }} đã tự dừng vì không hiển thị được biểu tượng. Máy này hiện không được áp dụng quy tắc.</p>{% endif %}
   {% endfor %}
   {% endif %}
 
@@ -48,7 +57,7 @@
     var out = document.getElementById('enroll_result');
     btn.addEventListener('click', function () {
       out.textContent = 'Đang tạo mã...';
-      fetch('/api/enroll-code', { method: 'POST' })
+      fetch('/api/enroll-code', { method: 'POST', body: new URLSearchParams({ csrf_token: '{{ csrf_token }}' }) })
         .then(function (r) { return r.json(); })
         .then(function (d) {
           out.textContent = d.enroll_code
@@ -119,6 +128,16 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="enabled" value="{{ 0 if child.category_block_enabled else 1 }}">
     <button type="submit" class="{{ '' if child.category_block_enabled else 'primary' }}">{{ "Tắt chặn" if child.category_block_enabled else "Bật chặn" }}</button>
+  </form>
+</div>
+
+<div class="card">
+  <strong>Ứng dụng luôn được phép</strong>
+  <div class="hint-text">Không bị chặn theo tên và không bị đóng khi hết giờ. Cách nhau bằng dấu phẩy, ví dụ: winword.exe, notepad.exe</div>
+  <form method="post" action="/allow-list">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="text" name="allowed_apps" value="{{ child.allowed_apps }}" style="width:100%;">
+    <button type="submit">Lưu danh sách cho phép</button>
   </form>
 </div>
 
@@ -253,7 +272,7 @@
 
 <div class="card">
   <h3>Yêu cầu từ bé ("Xin thêm giờ" / "Chặn nhầm")</h3>
-  <div class="table-wrap">
+  <div class="table-wrap scroll-box">
     <table>
       <thead>
         <tr><th>Loại</th><th>Nội dung</th><th>Trạng thái</th><th>Thao tác</th></tr>
@@ -291,7 +310,7 @@
 
 <div class="card">
   <h3>Sự kiện hoạt động gần đây</h3>
-  <div class="table-wrap">
+  <div class="table-wrap scroll-box">
     <table>
       <thead>
         <tr><th>Thời điểm</th><th>Loại</th><th>Đối tượng</th><th>Thời lượng (giây)</th></tr>
@@ -326,7 +345,7 @@
 
 <div class="card">
   <h3>Nhật ký thay đổi luật (Audit Log)</h3>
-  <div class="table-wrap">
+  <div class="table-wrap scroll-box">
     <table>
       <thead>
         <tr><th>Thời gian</th><th>Người đổi</th><th>IP</th><th>Mục</th><th>Cũ → Mới</th></tr>

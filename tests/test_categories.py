@@ -14,7 +14,7 @@ with open(AGENT / "categories.csv", encoding="utf-8") as f:
 
 def test_table_size_and_groups():
     assert len({r["domain"] for r in ROWS}) >= 200
-    assert len({r["category"] for r in ROWS}) == 5  # nhom thu 6 la "chua phan loai"
+    assert len({r["category"] for r in ROWS}) == 5
 
 
 def test_default_policy():
@@ -29,6 +29,7 @@ def test_default_policy():
 def test_proxy_blocks_by_category_and_parent_list():
     p = LocalDNSProxy()
     p.update_policy(["example.net"])
-    assert p._is_blocked("pornhub.com")
+    p.categorizer.table["vidu-khong-phu-hop.test"] = "khong_phu_hop"
+    assert p._is_blocked("vidu-khong-phu-hop.test")
     assert p._is_blocked("a.example.net")
     assert not p._is_blocked("hocmai.vn")

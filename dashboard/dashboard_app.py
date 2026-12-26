@@ -5,23 +5,32 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 from typing import Any
 from urllib.parse import quote
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
+<<<<<<< HEAD
+=======
+from cryptography.exceptions import InvalidTag
+>>>>>>> final_final
 from fastapi import Body, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
 
+from dashboard.admin_store import load_admins
+from dashboard.security import SESSION_SEC, login_guard, login_ip_limiter, signup_ip_limiter
+from server import crypto
 from server.dashboard_key import load_dashboard_key
+from server.tls_setup import CERT_PATH, client_context
 
 BASE_DIR = Path(__file__).resolve().parent
-AUTH_STORE_PATH = BASE_DIR / "auth_store.json"
-SERVER_URL = os.getenv("OGK_SERVER_URL", "http://127.0.0.1:8000")
-COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "false").lower() == "true"
+AUTH_STORE_PATH = Path(os.getenv("OGK_AUTH_STORE") or BASE_DIR / "auth_store.json")
+SERVER_URL = os.getenv("OGK_SERVER_URL", "https://127.0.0.1:8000")
+COOKIE_SECURE = os.getenv("OGK_COOKIE_SECURE", "true").lower() == "true"
 
 app = FastAPI(title="Đồng hành cùng con — Dashboard")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -43,55 +52,44 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
-def _build_default_users() -> dict[str, dict[str, Any]]:
-    return {
-        "parent@example.com": {
-            "id": 1,
-            "email": "parent@example.com",
-            "password_hash": hash_password("MatKhauAnToan123!"),
-            "role": "parent",
-            "child_name": "Bé Minh",
-            "child_id": 1,
-        }
-    }
-
-
 def save_auth_store(users: dict[str, dict[str, Any]], sessions: dict[str, dict[str, str]]) -> None:
     payload = {
         "users": users,
         "sessions": sessions,
     }
-    AUTH_STORE_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    AUTH_STORE_PATH.write_text(crypto.encrypt(json.dumps(payload, ensure_ascii=False), "auth_store"), encoding="utf-8")
 
 
 def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]]]:
     if AUTH_STORE_PATH.exists():
+        stored = AUTH_STORE_PATH.read_text(encoding="utf-8")
+        # Giải mã nằm ngoài try: sai khóa thì phải báo lỗi, không được coi như file rỗng rồi ghi đè
         try:
-            raw = json.loads(AUTH_STORE_PATH.read_text(encoding="utf-8"))
+            plain = crypto.decrypt(stored, "auth_store")
+        except InvalidTag:
+            raise RuntimeError(
+                f"Không giải mã được {AUTH_STORE_PATH}: file được mã hóa bằng khóa khác. "
+                "Hãy đổi tên file này rồi đăng ký lại tài khoản."
+            ) from None
+        try:
+            raw = json.loads(plain)
             users_raw = raw.get("users") if isinstance(raw, dict) else None
             sessions_raw = raw.get("sessions") if isinstance(raw, dict) else None
-            if isinstance(users_raw, dict) and users_raw:
+            if isinstance(users_raw, dict):
                 sessions: dict[str, dict[str, str]] = {}
                 if isinstance(sessions_raw, dict):
                     for k, v in sessions_raw.items():
-                        if isinstance(v, dict) and v.get("email"):
+                        if isinstance(v, dict) and v.get("email") and v.get("expires"):
                             sessions[str(k)] = {
                                 "email": str(v["email"]),
                                 "csrf": str(v.get("csrf") or secrets.token_urlsafe(24)),
-                            }
-                        elif isinstance(v, str):
-                            sessions[str(k)] = {
-                                "email": v,
-                                "csrf": secrets.token_urlsafe(24),
+                                "expires": float(v["expires"]),
                             }
                 return dict(users_raw), sessions
         except Exception:
             pass
 
-    users = _build_default_users()
-    sessions = {}
-    save_auth_store(users, sessions)
-    return users, sessions
+    return {}, {}
 
 
 USERS, SESSIONS = load_auth_store()
@@ -104,12 +102,16 @@ def render_page(
     context: dict[str, Any],
     status_code: int = 200,
 ) -> HTMLResponse:
-    return templates.TemplateResponse(
-        request,
-        template_name,
-        context=context,
-        status_code=status_code,
-    )
+    record = get_session_record(request)
+    # Trang đăng nhập/đăng ký luôn cần cookie CSRF riêng, kể cả khi trình duyệt còn phiên cũ
+    if record and template_name not in ("login.html", "signup.html"):
+        context["csrf_token"] = record["csrf"]
+        return templates.TemplateResponse(request, template_name, context=context, status_code=status_code)
+    pre_token = request.cookies.get("ogk_precsrf") or secrets.token_urlsafe(24)
+    context["csrf_token"] = pre_token
+    response = templates.TemplateResponse(request, template_name, context=context, status_code=status_code)
+    response.set_cookie("ogk_precsrf", pre_token, httponly=True, secure=COOKIE_SECURE, samesite="lax", max_age=3600)
+    return response
 
 
 def validate_password_strength(password: str) -> str | None:
@@ -131,7 +133,35 @@ def get_session_record(request: Request) -> dict[str, str] | None:
     token = request.cookies.get("ogk_dash_session")
     if not token or token not in SESSIONS:
         return None
-    return SESSIONS[token]
+    record = SESSIONS[token]
+    expired: bool = time.time() >= record["expires"]
+    if expired:
+        SESSIONS.pop(token, None)
+        save_auth_store(USERS, SESSIONS)
+        return None
+    return record
+
+
+def start_session(email: str, target: str = "/dashboard") -> RedirectResponse:
+    token = secrets.token_urlsafe(32)
+    SESSIONS[token] = {"email": email, "csrf": secrets.token_urlsafe(24), "expires": time.time() + SESSION_SEC}
+    save_auth_store(USERS, SESSIONS)
+    response = RedirectResponse(target, status_code=302)
+    response.set_cookie("ogk_dash_session", token, httponly=True, secure=COOKIE_SECURE, samesite="lax", max_age=SESSION_SEC)
+    response.delete_cookie("ogk_precsrf")
+    return response
+
+
+def verify_pre_csrf(request: Request, csrf_token: str) -> None:
+    expected = request.cookies.get("ogk_precsrf", "")
+    valid: bool = bool(expected) and hmac.compare_digest(expected.encode("utf-8"), csrf_token.encode("utf-8"))
+    if not valid:
+        raise HTTPException(status_code=403, detail="CSRF token không hợp lệ. Hãy tải lại trang.")
+
+
+def server_client(request: Request | None, email: str) -> httpx.Client:
+    verify = client_context() if SERVER_URL.startswith("https://") and CERT_PATH.exists() else True
+    return httpx.Client(base_url=SERVER_URL, timeout=5.0, headers=server_headers(request, email), verify=verify)
 
 
 def get_current_user(request: Request) -> dict[str, Any] | None:
@@ -139,6 +169,13 @@ def get_current_user(request: Request) -> dict[str, Any] | None:
     if not rec:
         return None
     return USERS.get(rec["email"])
+
+
+def get_admin_email(request: Request) -> str | None:
+    rec = get_session_record(request)
+    if not rec or rec["email"] not in load_admins():
+        return None
+    return rec["email"]
 
 
 def get_client_ip(request: Request) -> str:
@@ -160,7 +197,11 @@ def fetch_children(client: httpx.Client, user_email: str) -> list[dict[str, Any]
 def user_owns_device(user_email: str, device_id: str) -> bool:
     """Chỉ cho thao tác trên thiết bị của con mình hoặc con đã được chia sẻ."""
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(None, user_email) as client:
+>>>>>>> final_final
             r = client.get("/devices", params={"parent_email": user_email})
             return r.status_code == 200 and any(d.get("device_id") == device_id for d in r.json())
     except httpx.HTTPError:
@@ -170,7 +211,11 @@ def user_owns_device(user_email: str, device_id: str) -> bool:
 def request_device_link(request: Request, email: str, device_id: str, password_hash: str) -> str | None:
     """Gửi yêu cầu liên kết bằng ID thiết bị. Trả về thông báo lỗi, hoặc None nếu thành công."""
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, email) as client:
+>>>>>>> final_final
             r = client.post(
                 "/device-links",
                 headers=server_headers(request, email),
@@ -190,7 +235,7 @@ def request_device_link(request: Request, email: str, device_id: str, password_h
 def build_logs_view(client: httpx.Client, child_id: int | None) -> list[dict[str, Any]]:
     if child_id is None:
         return []
-    response = client.get("/audit-logs", params={"child_id": child_id, "limit": 50}, headers=server_headers())
+    response = client.get("/audit-logs", params={"child_id": child_id, "limit": 50})
     if response.status_code != 200:
         return []
     return [
@@ -317,10 +362,14 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     children: list[dict[str, Any]] = []
     links: dict[str, list] = {"managed": [], "waiting": []}
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+    with server_client(None, user_email) as client:
+>>>>>>> final_final
         try:
             children = fetch_children(client, user_email)
-            r_links = client.get("/device-links", params={"parent_email": user_email}, headers=server_headers())
+            r_links = client.get("/device-links", params={"parent_email": user_email})
             if r_links.status_code == 200:
                 links = r_links.json()
         except httpx.HTTPError:
@@ -559,6 +608,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
         "daily_limit_today": effective_daily_limit,
         "blocked_domains": ", ".join(blocked_domains_list),
         "blocked_apps": ", ".join(blocked_apps_list),
+        "allowed_apps": ", ".join((policy_data or {}).get("allowed_apps", [])),
         "domain_reasons": domain_reasons_map,
         "app_reasons": app_reasons_map,
         "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
@@ -568,6 +618,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     return {
         "child": child,
         "devices": devices,
+        "owner_child_ids": [c.get("child_id") for c in children if c.get("is_owner")],
         "links": links,
         "total_minutes": total_sec // 60,
         "used_seconds": total_sec,
@@ -610,9 +661,14 @@ def signup(
     child_name: str = Form(""),
     pair_mode: str = Form("new"),
     device_id: str = Form(""),
+    csrf_token: str = Form(""),
 ):
+    verify_pre_csrf(request, csrf_token)
+    client_allowed: bool = signup_ip_limiter.allow(get_client_ip(request))
+    if not client_allowed:
+        return render_page(request, "signup.html", {"user": None, "error": "Bạn thử quá nhiều lần. Vui lòng đợi rồi thử lại."}, status_code=429)
     clean_email = email.strip().lower()
-    if clean_email in USERS:
+    if clean_email in USERS or clean_email in load_admins():
         return render_page(
             request,
             "signup.html",
@@ -667,7 +723,11 @@ def signup(
         clean_child_name = ""
     else:
         try:
+<<<<<<< HEAD
             with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+            with server_client(request, clean_email) as client:
+>>>>>>> final_final
                 r_reg = client.post(
                     "/auth/register-parent",
                     headers=server_headers(request, clean_email),
@@ -690,21 +750,7 @@ def signup(
         "child_name": clean_child_name,
         "child_id": created_child_id,
     }
-    token = secrets.token_urlsafe(24)
-    csrf_token = secrets.token_urlsafe(24)
-    SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
-    save_auth_store(USERS, SESSIONS)
-
-    resp = RedirectResponse("/dashboard" if link_existing else "/dashboard?pair=new", status_code=302)
-    resp.set_cookie(
-        "ogk_dash_session",
-        token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=12 * 3600,
-    )
-    return resp
+    return start_session(clean_email, "/dashboard" if link_existing else "/dashboard?pair=new")
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -713,35 +759,29 @@ def login_page(request: Request):
 
 
 @app.post("/login")
-def login(request: Request, email: str = Form(...), password: str = Form(...)):
+def login(request: Request, email: str = Form(...), password: str = Form(...), csrf_token: str = Form("")):
+    verify_pre_csrf(request, csrf_token)
     clean_email = email.strip().lower()
-    user = USERS.get(clean_email)
-    if not user or not verify_password(password, user.get("password_hash", "")):
-        return render_page(
-            request,
-            "login.html",
-            {"user": None, "error": "Email hoặc mật khẩu không đúng."},
-            status_code=401,
-        )
-    token = secrets.token_urlsafe(24)
-    csrf_token = secrets.token_urlsafe(24)
-    SESSIONS[token] = {"email": clean_email, "csrf": csrf_token}
-    save_auth_store(USERS, SESSIONS)
-
-    resp = RedirectResponse("/dashboard", status_code=302)
-    resp.set_cookie(
-        "ogk_dash_session",
-        token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=12 * 3600,
-    )
-    return resp
+    client_allowed: bool = login_ip_limiter.allow(get_client_ip(request))
+    if not client_allowed:
+        return render_page(request, "login.html", {"user": None, "error": "Bạn thử quá nhiều lần. Vui lòng đợi vài phút."}, status_code=429)
+    wait_sec = login_guard.locked_seconds(clean_email)
+    if wait_sec > 0:
+        return render_page(request, "login.html", {"user": None, "error": f"Tài khoản tạm khóa. Thử lại sau {wait_sec // 60 + 1} phút."}, status_code=429)
+    admin_hash = load_admins().get(clean_email)
+    user = {"password_hash": admin_hash} if admin_hash else USERS.get(clean_email)
+    valid: bool = bool(user) and not user.get("disabled") and verify_password(password, user.get("password_hash", ""))
+    if not valid:
+        login_guard.record_failure(clean_email)
+        return render_page(request, "login.html", {"user": None, "error": "Email hoặc mật khẩu không đúng."}, status_code=401)
+    login_guard.record_success(clean_email)
+    return start_session(clean_email, "/admin" if admin_hash else "/dashboard")
 
 
 @app.post("/logout")
-def logout(request: Request):
+def logout(request: Request, csrf_token: str = Form("")):
+    if get_session_record(request):
+        verify_form_csrf(request, csrf_token)
     token = request.cookies.get("ogk_dash_session")
     if token:
         SESSIONS.pop(token, None)
@@ -749,6 +789,47 @@ def logout(request: Request):
     resp = RedirectResponse("/login", status_code=302)
     resp.delete_cookie("ogk_dash_session")
     return resp
+
+
+@app.on_event("startup")
+def encrypt_legacy_auth_store() -> None:
+    """Mã hóa file tài khoản cũ còn dạng rõ. Chỉ chạy khi dashboard thật sự khởi động."""
+    legacy: bool = AUTH_STORE_PATH.exists() and not AUTH_STORE_PATH.read_text(encoding="utf-8").startswith(crypto.PREFIX)
+    if legacy and USERS:
+        save_auth_store(USERS, SESSIONS)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page(request: Request):
+    if not get_admin_email(request):
+        raise HTTPException(status_code=403, detail="Chỉ dành cho admin.")
+    accounts = [{"email": email, "disabled": bool(u.get("disabled"))} for email, u in sorted(USERS.items())]
+    return render_page(request, "admin.html", {"user": None, "accounts": accounts})
+
+
+@app.post("/admin/accounts")
+def admin_accounts(request: Request, email: str = Form(...), action: str = Form(...), csrf_token: str = Form("")):
+    admin_email = get_admin_email(request)
+    if not admin_email:
+        raise HTTPException(status_code=403, detail="Chỉ dành cho admin.")
+    verify_form_csrf(request, csrf_token)
+    account = USERS.get(email)
+    if account is None or action not in ("enable", "disable", "reset_lockout"):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản hoặc thao tác.")
+    if action == "reset_lockout":
+        login_guard.record_success(email)
+    else:
+        account["disabled"] = action == "disable"
+        if account["disabled"]:
+            for token in [t for t, rec in SESSIONS.items() if rec["email"] == email]:
+                SESSIONS.pop(token, None)
+        save_auth_store(USERS, SESSIONS)
+    try:
+        with server_client(request, admin_email) as client:
+            client.post("/audit/admin", headers=server_headers(request, admin_email), json={"account": email, "action": action})
+    except httpx.HTTPError:
+        pass
+    return RedirectResponse("/admin", status_code=303)
 
 
 @app.get("/api/usage-status")
@@ -853,7 +934,11 @@ def decide_link(link_id: int, request: Request, decision: str = Form(...), csrf_
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             client.post(
                 f"/device-links/{link_id}/decision",
                 headers=server_headers(request, user["email"]),
@@ -877,7 +962,11 @@ def save_block_list(request: Request, payload: dict = Body(...)):
     body = {k: payload.get(k) or [] for k in ("blocked_domains", "blocked_apps")}
     body.update({k: payload.get(k) or {} for k in ("domain_reasons", "app_reasons")})
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             r = client.put(f"/policy/{device_id}/block-list", headers=server_headers(request, user["email"]), json=body)
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="Không kết nối được Server.")
@@ -888,6 +977,42 @@ def save_block_list(request: Request, payload: dict = Body(...)):
     return r.json()
 
 
+<<<<<<< HEAD
+=======
+@app.post("/devices/{device_id}/revoke")
+def revoke_device(device_id: str, request: Request, csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    with server_client(request, user["email"]) as client:
+        response = client.post(f"/devices/{device_id}/revoke")
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail="Không gỡ được thiết bị.")
+    SELECTED_DEVICE.pop(user["email"], None)
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+@app.post("/allow-list")
+def save_allow_list(request: Request, allowed_apps: str = Form(""), csrf_token: str = Form("")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    verify_form_csrf(request, csrf_token)
+    device_id = SELECTED_DEVICE.get(user["email"])
+    if device_id and user_owns_device(user["email"], device_id):
+        with server_client(request, user["email"]) as client:
+            r = client.put(
+                f"/policy/{device_id}/allow-list",
+                headers=server_headers(request, user["email"]),
+                json={"allowed_apps": allowed_apps.split(",")},
+            )
+            if r.status_code >= 400:
+                raise HTTPException(status_code=r.status_code, detail=r.json().get("detail", "Không lưu được"))
+    return RedirectResponse("/dashboard", status_code=302)
+
+
+>>>>>>> final_final
 @app.post("/category-block")
 def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token: str = Form("")):
     user = get_current_user(request)
@@ -896,7 +1021,11 @@ def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token
     verify_form_csrf(request, csrf_token)
     device_id = SELECTED_DEVICE.get(user["email"])
     if device_id and user_owns_device(user["email"], device_id):
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             r = client.put(
                 f"/policy/{device_id}/category-block",
                 headers=server_headers(request, user["email"]),
@@ -937,7 +1066,11 @@ def update_policy(
         dom_reasons = _parse_reasons_json(domain_reasons_json, is_domain=True)
         app_reasons = _parse_reasons_json(app_reasons_json, is_domain=False)
 
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             r = client.put(
                 f"/policy/{device_id}",
                 headers=server_headers(request, user["email"]),
@@ -979,7 +1112,11 @@ def send_device_command(
     if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
         payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
         try:
+<<<<<<< HEAD
             with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+            with server_client(request, user["email"]) as client:
+>>>>>>> final_final
                 r = client.post(
                     f"/commands/{device_id}",
                     headers=server_headers(request, user["email"]),
@@ -1009,7 +1146,11 @@ def decide_request(
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             r_all = client.get("/requests")
             target = next((x for x in r_all.json() if x.get("id") == req_id), None)
     except httpx.HTTPError:
@@ -1020,7 +1161,11 @@ def decide_request(
         extra_min = 15
         if decision == "approved":
             try:
+<<<<<<< HEAD
                 with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+                with server_client(request, user["email"]) as client:
+>>>>>>> final_final
                     r_list = client.get("/requests")
                     if r_list.status_code == 200:
                         matched = next(
@@ -1047,7 +1192,11 @@ def decide_request(
                 pass
         else:
             try:
+<<<<<<< HEAD
                 with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+                with server_client(request, user["email"]) as client:
+>>>>>>> final_final
                     client.post(
                         f"/requests/{req_id}/decision",
                         headers=server_headers(request, user["email"]),
@@ -1070,7 +1219,11 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
     verify_form_csrf(request, csrf_token)
 
     try:
+<<<<<<< HEAD
         with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+        with server_client(request, user["email"]) as client:
+>>>>>>> final_final
             client.delete(
                 f"/children/{child_id}/data",
                 headers=server_headers(request, user["email"]),
@@ -1082,15 +1235,20 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
 
 
 @app.post("/api/enroll-code")
-def create_enroll_code_for_user(request: Request):
+def create_enroll_code_for_user(request: Request, csrf_token: str = Form("")):
     user = get_current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=302)
 
+    verify_form_csrf(request, csrf_token)
     user_email = user["email"]
     child_id: int | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+    with server_client(request, user["email"]) as client:
+>>>>>>> final_final
         try:
             r_children = client.get("/children", params={"parent_email": user_email})
             if r_children.status_code == 200:
@@ -1226,7 +1384,11 @@ def api_child_view_by_device(device_id: str, request: Request):
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+    with server_client(None, user["email"]) as client:
+>>>>>>> final_final
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:
@@ -1344,7 +1506,11 @@ def child_view_by_device(device_id: str, request: Request):
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
+<<<<<<< HEAD
     with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
+=======
+    with server_client(None, user["email"]) as client:
+>>>>>>> final_final
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:
@@ -1397,7 +1563,7 @@ def child_view_by_device(device_id: str, request: Request):
         request,
         "child_view.html",
         {
-            "user": None,
+            "user": user,
             "child": child,
             "active_quota": daily_limit,
             "total_minutes": total_sec // 60,
