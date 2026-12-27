@@ -44,14 +44,8 @@ def run() -> None:
         client.post(f"/commands/{device_id}", json={"action": "lock_now"}, headers=HEADERS)
         request_id = client.post("/requests", json={"device_id": device_id, "request_type": "extend_time", "target": "+15m"}, headers=auth).json()["id"]
         client.post(f"/requests/{request_id}/decision", json={"decision": "rejected"}, headers=HEADERS)
-<<<<<<< HEAD
-        forged_res = client.post(f"/commands/{device_id}", json={"action": "sync_policy"})
-        check("chan lenh khi khong co khoa", forged_res.status_code == 403)
-        client.post(f"/commands/{device_id}", json={"action": "sync_policy"}, headers=HEADERS)
-=======
         forged = client.post(f"/commands/{device_id}", json={"action": "sync_policy", "actor": "gia_mao"})
         check("chan lenh khong co khoa", forged.status_code == 403)
->>>>>>> final_final
 
         logs = client.get("/audit-logs", params={"child_id": child_id}, headers=HEADERS).json()
         actions = {item["action"] for item in logs}

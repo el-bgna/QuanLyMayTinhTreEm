@@ -151,12 +151,9 @@ class ChildTrayApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.device_id)
-<<<<<<< HEAD
-=======
 
     def icon_is_visible(self) -> bool:
         return bool(self.icon is not None and self.icon.visible)
->>>>>>> final_final
 
     def create_icon_image(self, color="#22c55e"):
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))

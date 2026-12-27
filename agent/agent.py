@@ -26,14 +26,9 @@ from block_notice import BlockNotifier, start_sinkhole
 from usage_tracker import UsageTracker
 import secure_link
 from dns_proxy import LocalDNSProxy
-<<<<<<< HEAD
-from categorizer import DomainCategorizer
-from tray_launcher import start_tray_watchdog
-=======
 from categorizer import DomainCategorizer, is_always_allowed
 from tray_launcher import start_tray_watchdog
 from trusted_clock import TrustedClock
->>>>>>> final_final
 
 try:
     import websocket
@@ -60,10 +55,7 @@ GRACE_PERIOD_SEC = 60.0
 NOTICE_BEFORE_LOCK_SEC = 15.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
-<<<<<<< HEAD
-=======
 LOCAL_TOKEN_NAME = "local_token"
->>>>>>> final_final
 SERVICE_MODE = False  # agent_service.py đặt thành True
 TRAY_STALE_SEC = 10
 STRICT_HMAC = os.getenv("OGK_STRICT_HMAC", "false").lower() == "true"
@@ -130,8 +122,6 @@ def service_idle_seconds(state_ref: dict) -> float:
     return 0.0  # tray bị tắt thì vẫn tính giờ
 
 
-<<<<<<< HEAD
-=======
 def foreground_app(state_ref: dict) -> str:
     report = state_ref.get("tray_app")
     if not report:
@@ -181,7 +171,6 @@ def session_is_locked() -> bool:
         return False
 
 
->>>>>>> final_final
 def lock_screen() -> None:
     try:
         if SERVICE_MODE:
@@ -190,8 +179,6 @@ def lock_screen() -> None:
             subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], timeout=4)
     except Exception as exc:
         safe_log(f"[agent] Khong khoa duoc man hinh: {exc}")
-<<<<<<< HEAD
-=======
 
 
 CLOCK: TrustedClock | None = None
@@ -199,7 +186,6 @@ CLOCK: TrustedClock | None = None
 
 def local_now() -> datetime:
     return CLOCK.local_now() if CLOCK else datetime.now()
->>>>>>> final_final
 
 
 def utcnow_iso() -> str:
@@ -221,6 +207,14 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
 
 def today_str() -> str:
     return local_now().strftime("%Y-%m-%d")
+
+
+CATEGORIZER = DomainCategorizer()
+
+
+def category_blocked_domains(enabled: bool) -> list[str]:
+    """Ten mien bi chan theo phan loai, gui cho extension."""
+    return [d for d in CATEGORIZER.table if CATEGORIZER.is_blocked(d, enabled)]
 
 
 def load_config() -> dict:
@@ -254,10 +248,8 @@ def cleanup_stale_dns_backups() -> None:
     for p in BASE_DIR.glob("dns_backup_*.json"):
         if p == DNS_BACKUP_PATH:
             continue
-        try:
-            p.unlink(missing_ok=True)
-        except Exception:
-            pass
+        # Lần chạy trước bị tắt ngang: khôi phục DNS rồi mới xóa file backup
+        _restore_dns_from(p)
 
 
 def _run_ps(cmd: str, timeout: int = 8) -> subprocess.CompletedProcess:
@@ -325,17 +317,19 @@ def apply_system_dns_capture(listen_ip: str = "127.0.0.1") -> bool:
             if isinstance(cur_dns, str):
                 cur_dns = [cur_dns]
             old_servers = [str(s).strip() for s in cur_dns if str(s).strip() and str(s).strip() != listen_ip]
-            if old_servers:
-                backup[alias] = old_servers
+            # Ghi backup TRƯỚC khi đổi DNS; danh sách rỗng = khi khôi phục thì reset về DHCP
+            backup[alias] = old_servers
+            DNS_BACKUP_PATH.write_text(json.dumps(backup, indent=2, ensure_ascii=False), encoding="utf-8")
             res = _run_ps(
-                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '{listen_ip}'; "
-                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ResetServerAddresses -AddressFamily IPv6"
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '{listen_ip}' -ErrorAction Stop; "
+                # Trỏ DNS IPv6 về ::1 để máy không đi vòng qua DNS IPv6 của router
+                f"Set-DnsClientServerAddress -InterfaceIndex {int(idx)} -ServerAddresses '::1' -ErrorAction SilentlyContinue; "
+                "exit 0"
             )
             if res.returncode == 0:
                 changed_aliases.append(alias)
         if not changed_aliases:
             return False
-        DNS_BACKUP_PATH.write_text(json.dumps(backup, indent=2, ensure_ascii=False), encoding="utf-8")
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
         return True
     except Exception:
@@ -350,21 +344,24 @@ def restore_system_dns() -> None:
         if _DNS_RESTORED_ONCE:
             return
         _DNS_RESTORED_ONCE = True
+    _restore_dns_from(DNS_BACKUP_PATH)
+
+
+def _restore_dns_from(path: Path) -> None:
     try:
-        if not DNS_BACKUP_PATH.exists():
+        if not path.exists():
             return
-        backup = json.loads(DNS_BACKUP_PATH.read_text(encoding="utf-8"))
+        backup = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(backup, dict):
             for alias, servers in backup.items():
                 clean = [str(s).strip() for s in (servers or []) if str(s).strip() and str(s).strip() != "127.0.0.1"]
-                ps_cmd = (
-                    f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ResetServerAddresses"
-                    if not clean
-                    else f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses @({','.join(repr(s) for s in clean)})"
-                )
+                # Reset trước để bỏ cả ::1 (IPv6), rồi đặt lại DNS cũ nếu có
+                ps_cmd = f"Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ResetServerAddresses"
+                if clean:
+                    ps_cmd += f"; Set-DnsClientServerAddress -InterfaceAlias '{alias}' -ServerAddresses @({','.join(repr(s) for s in clean)})"
                 _run_ps(ps_cmd)
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=6)
-        DNS_BACKUP_PATH.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -605,7 +602,8 @@ def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
         threading.Thread(target=_sync_firewall_block, args=(list(domains),), daemon=True).start()
         subprocess.run(["ipconfig", "/flushdns"], capture_output=True, text=True, timeout=5)
         return True
-    except Exception:
+    except Exception as exc:
+        safe_log(f"[agent] KHONG ghi duoc file hosts (can chay bang quyen Administrator): {exc}")
         return False
 
 
@@ -705,9 +703,6 @@ class ThreadingLocalHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
-<<<<<<< HEAD
-def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None) -> ThreadingLocalHTTPServer:
-=======
 def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock, save_cfg_fn, enqueue_event_fn, server_url: str, device_id: str, token: str, categorizer=None, notifier=None) -> ThreadingLocalHTTPServer:
     # Token cuc bo: doi moi moi lan service khoi dong, chi tray doc tu thu muc cai dat
     local_token: str = secrets.token_hex(32)
@@ -717,7 +712,6 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
         safe_log(f"[agent] KHONG ghi duoc token cuc bo: {exc}")
     greeted_trays: set[str] = set()
 
->>>>>>> final_final
     class LocalHandler(BaseHTTPRequestHandler):
         def _has_local_token(self) -> bool:
             sent: str = self.headers.get("X-OGK-Token") or ""
@@ -752,13 +746,9 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                             "ok": True,
                             "deviceId": str(cfg.get("device_id") or device_id),
                             "enabled": True,
-<<<<<<< HEAD
-                            "blockedDomains": list(pol_obj.get("blocked_domains") or []),
-=======
                             "blockedDomains": [d for d in (pol_obj.get("blocked_domains") or []) if not is_always_allowed(d)] + category_blocked_domains(
                                 bool(pol_obj.get("category_block_enabled", True))
                             ),
->>>>>>> final_final
                             "domainReasons": dom_reasons,
                         }
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -852,11 +842,7 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
         def do_POST(self):
             try:
                 if self.path == "/user-activity":
-<<<<<<< HEAD
-                    if self.headers.get("Origin"):  # chỉ nhận từ tray, không nhận từ trang web
-=======
                     if self.headers.get("Origin") or not self._has_local_token():  # chỉ nhận từ tray
->>>>>>> final_final
                         self.send_response(403)
                         self.end_headers()
                         return
@@ -864,11 +850,6 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     with cfg_lock:
                         state_ref["tray_idle"] = (float(data["idle_sec"]), int(data["session_id"]), time.monotonic())
-<<<<<<< HEAD
-                    self.send_response(204)
-                    self.end_headers()
-                    return
-=======
                         app_name: str = str(data.get("app") or "")[:120]
                         state_ref["tray_app"] = (app_name, int(data["session_id"]), time.monotonic())
                         if data.get("icon_visible") is True:
@@ -898,7 +879,6 @@ def start_local_tray_bridge(cfg: dict, state_ref: dict, cfg_lock: threading.Lock
                     self.send_response(204 if accepted else 400)
                     self.end_headers()
                     return
->>>>>>> final_final
                 if self.path == "/child-request":
                     length = int(self.headers.get("Content-Length", 0))
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -1105,16 +1085,12 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         start_sinkhole(on_blocked_visit, safe_log)
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
-    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)))
+    dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
     threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
     dns_proxy.start()
 
     if bool(args.capture_dns) and not bool(args.no_capture_dns):
         disable_browser_doh_policies()
-<<<<<<< HEAD
-        if _dns_selftest("127.0.0.1", 53):
-            apply_system_dns_capture("127.0.0.1")
-=======
         def capture_dns_worker() -> None:
             # Service co the khoi dong truoc khi co mang: thu lai cho den khi duoc
             while not stop_event.is_set():
@@ -1125,7 +1101,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 stop_event.wait(30)
 
         threading.Thread(target=capture_dns_worker, daemon=True).start()
->>>>>>> final_final
 
     stop_workers = threading.Event()
     last_cfg_save_mono = time.monotonic()
@@ -1167,12 +1142,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             elif action == "lock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = True
-<<<<<<< HEAD
-                threading.Thread(target=enforce_blocked_apps_legacy, args=(DEFAULT_TIMEUP_APPS,), daemon=True).start()
-                if os.name == "nt":
-                    threading.Thread(target=lock_screen, daemon=True).start()
-=======
->>>>>>> final_final
             elif action == "unlock_now":
                 _clear_bonus_state()
                 state_ref["force_locked"] = False
@@ -1247,8 +1216,6 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log,
                         TRAY_STALE_SEC, stop_without_icon)
-
-    start_tray_watchdog(state_ref, stop_workers, SERVICE_MODE, console_session_id, console_has_user, safe_log, TRAY_STALE_SEC)
 
     def wipe_local_data(nonce: str) -> None:
         with cfg_lock:
@@ -1332,11 +1299,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     state_ref["last_summary_mono"] = time.monotonic()
                     state_ref["remote_summary"] = remote_summary
                 if isinstance(fetched_policy, dict):
-<<<<<<< HEAD
-                    ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, token)
-=======
                     ok_pol, _ = verify_and_accept_policy(fetched_policy, device_id, current_ver, enqueue_event, str(cfg.get("policy_key") or ""))
->>>>>>> final_final
                     if ok_pol:
                         cfg["policy"] = fetched_policy
                         cfg["policy_version"] = int(fetched_policy.get("policy_version", current_ver))
@@ -1345,7 +1308,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                         cfg["domain_reasons"] = {_normalize_domain(k): str(v).strip() for k, v in dom_reasons_pol.items() if _normalize_domain(k)}
                         cfg["app_reasons"] = {str(k).strip().lower(): str(v).strip() for k, v in app_reasons_pol.items() if str(k).strip()}
                         domains_to_apply = list(fetched_policy.get("blocked_domains") or [])
-                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)))
+                        dns_proxy.update_policy(domains_to_apply, bool(fetched_policy.get("safesearch_enabled", True)), bool(fetched_policy.get("category_block_enabled", True)))
                         first_sync_done = True
                         state_ref["force_sync"] = False
                         flush_config_locked()
@@ -1400,11 +1363,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 last_tick += elapsed  # giữ phần lẻ giây để không đếm thiếu
 
             idle_sec = service_idle_seconds(state_ref) if SERVICE_MODE else get_idle_seconds()
-<<<<<<< HEAD
-            is_idle = idle_sec > IDLE_LIMIT_SEC
-=======
             is_idle = session_is_locked() or idle_sec > IDLE_LIMIT_SEC
->>>>>>> final_final
 
             with cfg_lock:
                 for message in CLOCK.check():

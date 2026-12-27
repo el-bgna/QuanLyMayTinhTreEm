@@ -11,10 +11,7 @@ from urllib.parse import quote
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
-<<<<<<< HEAD
-=======
 from cryptography.exceptions import InvalidTag
->>>>>>> final_final
 from fastapi import Body, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -197,11 +194,7 @@ def fetch_children(client: httpx.Client, user_email: str) -> list[dict[str, Any]
 def user_owns_device(user_email: str, device_id: str) -> bool:
     """Chỉ cho thao tác trên thiết bị của con mình hoặc con đã được chia sẻ."""
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(None, user_email) as client:
->>>>>>> final_final
             r = client.get("/devices", params={"parent_email": user_email})
             return r.status_code == 200 and any(d.get("device_id") == device_id for d in r.json())
     except httpx.HTTPError:
@@ -211,11 +204,7 @@ def user_owns_device(user_email: str, device_id: str) -> bool:
 def request_device_link(request: Request, email: str, device_id: str, password_hash: str) -> str | None:
     """Gửi yêu cầu liên kết bằng ID thiết bị. Trả về thông báo lỗi, hoặc None nếu thành công."""
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, email) as client:
->>>>>>> final_final
             r = client.post(
                 "/device-links",
                 headers=server_headers(request, email),
@@ -362,11 +351,7 @@ def fetch_dashboard_data(user_email: str, requested_device_id: str | None = None
     children: list[dict[str, Any]] = []
     links: dict[str, list] = {"managed": [], "waiting": []}
 
-<<<<<<< HEAD
-    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
     with server_client(None, user_email) as client:
->>>>>>> final_final
         try:
             children = fetch_children(client, user_email)
             r_links = client.get("/device-links", params={"parent_email": user_email})
@@ -723,11 +708,7 @@ def signup(
         clean_child_name = ""
     else:
         try:
-<<<<<<< HEAD
-            with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
             with server_client(request, clean_email) as client:
->>>>>>> final_final
                 r_reg = client.post(
                     "/auth/register-parent",
                     headers=server_headers(request, clean_email),
@@ -934,11 +915,7 @@ def decide_link(link_id: int, request: Request, decision: str = Form(...), csrf_
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             client.post(
                 f"/device-links/{link_id}/decision",
                 headers=server_headers(request, user["email"]),
@@ -962,11 +939,7 @@ def save_block_list(request: Request, payload: dict = Body(...)):
     body = {k: payload.get(k) or [] for k in ("blocked_domains", "blocked_apps")}
     body.update({k: payload.get(k) or {} for k in ("domain_reasons", "app_reasons")})
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             r = client.put(f"/policy/{device_id}/block-list", headers=server_headers(request, user["email"]), json=body)
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="Không kết nối được Server.")
@@ -977,8 +950,6 @@ def save_block_list(request: Request, payload: dict = Body(...)):
     return r.json()
 
 
-<<<<<<< HEAD
-=======
 @app.post("/devices/{device_id}/revoke")
 def revoke_device(device_id: str, request: Request, csrf_token: str = Form("")):
     user = get_current_user(request)
@@ -1012,7 +983,6 @@ def save_allow_list(request: Request, allowed_apps: str = Form(""), csrf_token: 
     return RedirectResponse("/dashboard", status_code=302)
 
 
->>>>>>> final_final
 @app.post("/category-block")
 def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token: str = Form("")):
     user = get_current_user(request)
@@ -1021,11 +991,7 @@ def toggle_category_block(request: Request, enabled: int = Form(...), csrf_token
     verify_form_csrf(request, csrf_token)
     device_id = SELECTED_DEVICE.get(user["email"])
     if device_id and user_owns_device(user["email"], device_id):
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             r = client.put(
                 f"/policy/{device_id}/category-block",
                 headers=server_headers(request, user["email"]),
@@ -1066,11 +1032,7 @@ def update_policy(
         dom_reasons = _parse_reasons_json(domain_reasons_json, is_domain=True)
         app_reasons = _parse_reasons_json(app_reasons_json, is_domain=False)
 
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             r = client.put(
                 f"/policy/{device_id}",
                 headers=server_headers(request, user["email"]),
@@ -1112,11 +1074,7 @@ def send_device_command(
     if action in {"lock_now", "unlock_now", "add_15m", "sync_policy", "wipe"}:
         payload = {"minutes": max(1, min(int(minutes), 120))} if action in {"unlock_now", "add_15m"} else {}
         try:
-<<<<<<< HEAD
-            with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
             with server_client(request, user["email"]) as client:
->>>>>>> final_final
                 r = client.post(
                     f"/commands/{device_id}",
                     headers=server_headers(request, user["email"]),
@@ -1146,11 +1104,7 @@ def decide_request(
         return RedirectResponse("/login", status_code=302)
     verify_form_csrf(request, csrf_token)
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             r_all = client.get("/requests")
             target = next((x for x in r_all.json() if x.get("id") == req_id), None)
     except httpx.HTTPError:
@@ -1161,11 +1115,7 @@ def decide_request(
         extra_min = 15
         if decision == "approved":
             try:
-<<<<<<< HEAD
-                with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
                 with server_client(request, user["email"]) as client:
->>>>>>> final_final
                     r_list = client.get("/requests")
                     if r_list.status_code == 200:
                         matched = next(
@@ -1192,11 +1142,7 @@ def decide_request(
                 pass
         else:
             try:
-<<<<<<< HEAD
-                with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
                 with server_client(request, user["email"]) as client:
->>>>>>> final_final
                     client.post(
                         f"/requests/{req_id}/decision",
                         headers=server_headers(request, user["email"]),
@@ -1219,11 +1165,7 @@ def delete_data(child_id: int, request: Request, csrf_token: str = Form("")):
     verify_form_csrf(request, csrf_token)
 
     try:
-<<<<<<< HEAD
-        with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
         with server_client(request, user["email"]) as client:
->>>>>>> final_final
             client.delete(
                 f"/children/{child_id}/data",
                 headers=server_headers(request, user["email"]),
@@ -1244,11 +1186,7 @@ def create_enroll_code_for_user(request: Request, csrf_token: str = Form("")):
     user_email = user["email"]
     child_id: int | None = None
 
-<<<<<<< HEAD
-    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
     with server_client(request, user["email"]) as client:
->>>>>>> final_final
         try:
             r_children = client.get("/children", params={"parent_email": user_email})
             if r_children.status_code == 200:
@@ -1384,11 +1322,7 @@ def api_child_view_by_device(device_id: str, request: Request):
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
-<<<<<<< HEAD
-    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
     with server_client(None, user["email"]) as client:
->>>>>>> final_final
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:
@@ -1506,11 +1440,7 @@ def child_view_by_device(device_id: str, request: Request):
     device_info: dict[str, Any] | None = None
     stats_data: dict[str, Any] | None = None
 
-<<<<<<< HEAD
-    with httpx.Client(base_url=SERVER_URL, headers=server_headers(), timeout=5.0) as client:
-=======
     with server_client(None, user["email"]) as client:
->>>>>>> final_final
         try:
             r_dev = client.get("/devices")
             if r_dev.status_code == 200:

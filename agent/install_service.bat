@@ -50,22 +50,13 @@ set /p "ENROLL_CODE=Ma ghep doi 8 ky tu: "
 sc query OGKAgent >nul 2>&1 && ("%PY%" agent_service.py remove)
 "%PY%" agent_service.py --startup delayed install || goto :fail
 sc failure OGKAgent reset= 86400 actions= restart/5000/restart/5000/restart/30000 >nul
-<<<<<<< HEAD
-set "PYW="
-for /f "delims=" %%P in ('python -c "import sys;print(sys.exec_prefix)"') do set "PYW=%%P\pythonw.exe"
-if not exist "%PYW%" goto :fail
-=======
->>>>>>> final_final
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OGKTray /t REG_SZ /d "\"%PYW%\" \"%DST%\tray_ui.py\"" /f >nul
 net start OGKAgent || goto :fail
 echo.
 echo Da cai xong. Tray se hien sau khoang 10 giay. Log: %DST%\agent.log
-<<<<<<< HEAD
-=======
 echo.
 echo [!] Tai khoan cua tre KHONG duoc nam trong danh sach Administrators duoi day:
 powershell -NoProfile -Command "Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object { '    ' + $_.Name }"
->>>>>>> final_final
 pause
 exit /b 0
 
