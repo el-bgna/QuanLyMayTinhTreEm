@@ -274,7 +274,7 @@ class ChildTrayApp:
 
             self.root.after(0, self.refresh_open_window_labels)
             self.update_tray_visuals()
-            time.sleep(2)
+            time.sleep(1)
 
     def tick_second(self):
         if not self.running:

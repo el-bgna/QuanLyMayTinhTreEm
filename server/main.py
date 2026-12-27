@@ -282,6 +282,22 @@ def remember_base_quota(policy: models.Policy) -> None:
         policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
 
 
+def roll_over_quota(db: Session, policy: models.Policy | None) -> None:
+    if policy and apply_daily_quota(policy):
+        db.commit()
+
+
+def used_seconds_today(device: models.Device) -> int:
+    seen = device.last_seen
+    if not seen:
+        return 0
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    if seen.astimezone().date() != datetime.now().date():
+        return 0
+    return max(0, int(device.uptime_sec or 0))
+
+
 class AgentWSManager:
     def __init__(self) -> None:
         self._sockets: dict[str, WebSocket] = {}
@@ -767,6 +783,7 @@ def get_child_summary(
     device = verify_device_token_str(db, device_id, bearer or token)
     child = db.query(models.Child).filter(models.Child.id == device.child_id).first()
     policy = db.query(models.Policy).filter(models.Policy.device_id == device.id).first()
+    roll_over_quota(db, policy)
 
     stats = _build_device_stats(db, device, days=1)
 
@@ -799,7 +816,7 @@ def get_child_summary(
     parent_changes = [audit.serialize_log(log) for log in audit.child_audit_rows(db, device.child_id, 50)]
 
     limit_min = int(policy.daily_limit_minutes) if policy else 120
-    used_sec = max(0, int(device.uptime_sec or 0))
+    used_sec = used_seconds_today(device)
     rem_sec = max(0, limit_min * 60 - used_sec)
     recent_online = is_device_recently_seen(device)
 
@@ -1217,6 +1234,7 @@ def get_policy(
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
+    roll_over_quota(db, policy)
     domains = json.loads(policy.blocked_domains_json or "[]")
     apps = json.loads(policy.blocked_apps_json or "[]")
     raw_sched = json.loads(policy.schedule_7x48_json or "{}")
@@ -1351,7 +1369,7 @@ def list_devices(request: Request, db: Session = Depends(get_db)):
             "is_online": is_device_recently_seen(d, now),
             "child_is_admin": bool(d.child_is_admin),
             "stopped_no_icon": d.agent_status == "no_icon",
-            "uptime_sec": d.uptime_sec,
+            "uptime_sec": used_seconds_today(d),
             "force_locked": bool(d.force_locked),
             "bonus_until": d.bonus_until.isoformat() if d.bonus_until else None,
             "last_seen": d.last_seen.isoformat() if d.last_seen else None,
@@ -1601,6 +1619,14 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
         raise HTTPException(status_code=404, detail="Request not found")
     parent = access.current_parent(request, db)
     access.owned_device(db, parent, req.device_id)
+
+    claimed = (
+        db.query(models.AccessRequest)
+        .filter(models.AccessRequest.id == request_id, models.AccessRequest.status == "pending")
+        .update({"status": payload.decision}, synchronize_session=False)
+    )
+    if not claimed:
+        raise HTTPException(status_code=409, detail="Request already decided")
 
     now = utcnow()
     old_val_str = f"Yêu cầu #{req.id} ({req.target}): {req.status}"

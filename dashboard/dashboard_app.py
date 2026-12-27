@@ -824,6 +824,8 @@ def usage_status(request: Request):
         "remaining_seconds": data["remaining_seconds"],
         "bonus_remaining_seconds": data["bonus_remaining_seconds"],
         "daily_limit_minutes": get_active_quota(data["child"]),
+        "quota_weekday": data["child"]["daily_quota_weekday_min"],
+        "quota_weekend": data["child"]["daily_quota_weekend_min"],
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
     }
@@ -838,6 +840,8 @@ def live_feeds(request: Request):
     return {
         "blocked_count": data["blocked_count"],
         "daily_limit_minutes": get_active_quota(data["child"]),
+        "quota_weekday": data["child"]["daily_quota_weekday_min"],
+        "quota_weekend": data["child"]["daily_quota_weekend_min"],
         "policy_version": data["child"]["policy_version"],
         "is_online": data["is_online"],
         "is_paused": data["is_paused"],
@@ -1376,8 +1380,8 @@ def api_child_view_by_device(device_id: str, request: Request):
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
         "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
-        "daily_quota_weekday_min": daily_limit,
-        "daily_quota_weekend_min": daily_limit,
+        "daily_quota_weekday_min": int((policy_data or {}).get("quota_weekday", daily_limit)),
+        "daily_quota_weekend_min": int((policy_data or {}).get("quota_weekend", daily_limit)),
     }
     return _serialize_child_view_payload(
         child=child,
@@ -1486,8 +1490,8 @@ def child_view_by_device(device_id: str, request: Request):
         "id": device_info.get("child_id", 1),
         "device_id": device_id,
         "name": device_info.get("hostname") or "Thiết bị của em", "category_block_enabled": policy_data.get("category_block_enabled", True) if policy_data else True,
-        "daily_quota_weekday_min": daily_limit,
-        "daily_quota_weekend_min": daily_limit,
+        "daily_quota_weekday_min": int((policy_data or {}).get("quota_weekday", daily_limit)),
+        "daily_quota_weekend_min": int((policy_data or {}).get("quota_weekend", daily_limit)),
     }
     return render_page(
         request,

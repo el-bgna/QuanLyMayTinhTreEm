@@ -88,7 +88,7 @@
   </div>
   <div class="card">
     <div class="stat-label">Hạn mức cuối tuần</div>
-    <div class="stat-num">{{ child.daily_quota_weekend_min }} phút</div>
+    <div class="stat-num" id="quota-weekend-text">{{ child.daily_quota_weekend_min }} phút</div>
   </div>
 </div>
 
@@ -697,6 +697,7 @@
   var csrfToken = {{ (csrf_token | default("")) | tojson }};
   var blockedEl = document.getElementById("blocked-count-text");
   var quotaEl = document.getElementById("quota-weekday-text");
+  var weekendEl = document.getElementById("quota-weekend-text");
   var reqBody = document.getElementById("requests-tbody");
   var evBody = document.getElementById("events-tbody");
   var logBody = document.getElementById("logs-tbody");
@@ -741,7 +742,8 @@
       .then(function (data) {
         if (!data || data.error) return;
         if (blockedEl && typeof data.blocked_count === "number") blockedEl.textContent = data.blocked_count;
-        if (quotaEl && typeof data.daily_limit_minutes === "number") quotaEl.textContent = data.daily_limit_minutes + " phút";
+        if (quotaEl && typeof data.quota_weekday === "number") quotaEl.textContent = data.quota_weekday + " phút";
+        if (weekendEl && typeof data.quota_weekend === "number") weekendEl.textContent = data.quota_weekend + " phút";
         paintRequests(data.requests); paintEvents(data.events); paintLogs(data.logs);
       })
       .catch(function (err) { console.error("Lỗi làm mới live-feeds:", err); })
