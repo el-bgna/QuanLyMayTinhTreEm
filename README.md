@@ -68,6 +68,20 @@ Xem địa chỉ IP của máy server bằng lệnh `ipconfig`.
 2. Nhập email, mật khẩu và tên của bé.
 3. Mật khẩu cần ít nhất 10 ký tự, gồm chữ hoa, chữ thường, số và ký tự đặc biệt.
 
+### Tài khoản demo
+
+Dùng khi trình diễn hoặc chấm bài. Tài khoản này không tự có, phải tạo bằng lệnh. Chạy `start_server.bat` ít nhất một lần, chạy `stop_server.bat`, rồi mở cửa sổ lệnh tại thư mục đồ án:
+
+```bat
+.venv\Scripts\python -m dashboard.make_demo
+```
+
+| Email | Mật khẩu |
+|---|---|
+| `demo@ogk.test` | `PhuHuynhDemo#2026` |
+
+Sau đó chạy lại `start_server.bat` và đăng nhập. Mật khẩu này công khai, chỉ dùng để chạy thử.
+
 ### Quản trị viên (không bắt buộc)
 
 Admin có thể khóa, mở tài khoản phụ huynh và xóa khóa tạm do nhập sai mật khẩu. Mở cửa sổ lệnh tại thư mục đồ án:
@@ -102,6 +116,8 @@ Agent được cài vào `C:\Program Files\OGK\agent`.
 2. Trên dashboard, thiết bị của bé hiển thị đang trực tuyến.
 3. Thêm một tên miền vào danh sách chặn và bấm **Xác nhận**.
 4. Trên máy trẻ, đóng hẳn trình duyệt, mở lại và truy cập tên miền đó. Trang phải bị chặn.
+
+Để thử chặn theo phân loại, truy cập `http://ruou.vidu.test` trên máy trẻ. Nhóm "không phù hợp lứa tuổi" dùng 10 tên miền mô phỏng đuôi `.vidu.test` trong `agent/categories.csv`. Đuôi `.test` được dành riêng cho thử nghiệm, không trỏ tới trang thật.
 
 ## 8. Sử dụng nhanh
 
