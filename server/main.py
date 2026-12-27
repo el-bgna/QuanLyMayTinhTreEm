@@ -1250,8 +1250,9 @@ def get_policy(
         "blocked_domains": domains,
         "blocked_apps": apps,
         "allowed_apps": raw_sched.get("_allowed_apps", []),
-        "domain_reasons": reasons.get("domains", {}) if isinstance(reasons, dict) else {},
-        "app_reasons": reasons.get("apps", {}) if isinstance(reasons, dict) else {},
+        # Chỉ trả lí do của mục còn bị chặn (dọn cả dữ liệu cũ đã duyệt trước đây)
+        "domain_reasons": {k: v for k, v in reasons.get("domains", {}).items() if k in domains} if isinstance(reasons, dict) else {},
+        "app_reasons": {k: v for k, v in reasons.get("apps", {}).items() if k in apps} if isinstance(reasons, dict) else {},
         "safesearch_enabled": policy.safesearch_enabled,
         "category_block_enabled": policy.category_block_enabled,
     }
@@ -1665,6 +1666,14 @@ async def decide_access_request(request_id: int, payload: RequestDecisionBody, r
                     domains, apps = new_domains, new_apps
                     policy.blocked_domains_json = json.dumps(domains)
                     policy.blocked_apps_json = json.dumps(apps)
+                    # Xóa luôn lí do chặn, nếu không mục này vẫn hiện trong danh sách
+                    sched = json.loads(policy.schedule_7x48_json or "{}")
+                    reasons = sched.get("_reasons", {})
+                    sched["_reasons"] = {
+                        "domains": {k: v for k, v in reasons.get("domains", {}).items() if k in domains},
+                        "apps": {k: v for k, v in reasons.get("apps", {}).items() if k in apps},
+                    }
+                    policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
                     changed = True
             if changed:
                 next_version = policy.policy_version + 1

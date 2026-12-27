@@ -73,6 +73,28 @@ class AccessRequestTest(unittest.TestCase):
         self.assertEqual(api.get(f"/policy/{device}").json()["daily_limit_minutes"], limit)
 
 
+class UnblockRequestTest(unittest.TestCase):
+    def test_approved_target_leaves_block_list(self):
+        api, device = new_device("unblock@example.com")
+        api.put(f"/policy/{device}/block-list", json={
+            "blocked_domains": ["github.com", "youtube.com"], "blocked_apps": ["notepad.exe"],
+            "domain_reasons": {"github.com": "a", "youtube.com": "b"}, "app_reasons": {"notepad.exe": "c"},
+        })
+        for target in ("github.com", "notepad.exe"):
+            db = SessionLocal()
+            row = models.AccessRequest(device_id=device, request_type="unblock_target", target=target, reason="x")
+            db.add(row)
+            db.commit()
+            request_id = row.id
+            db.close()
+            done = api.post(f"/requests/{request_id}/decision", json={"decision": "approved"})
+            self.assertEqual(done.status_code, 200)
+        policy = api.get(f"/policy/{device}").json()
+        self.assertEqual(policy["blocked_domains"], ["youtube.com"])
+        self.assertEqual(policy["domain_reasons"], {"youtube.com": "b"})
+        self.assertEqual((policy["blocked_apps"], policy["app_reasons"]), ([], {}))
+
+
 class OfflineDeviceTest(unittest.TestCase):
     def test_new_day_applies_while_device_is_off(self):
         api, device = new_device("offline@example.com")
