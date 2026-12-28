@@ -52,7 +52,7 @@ IDLE_LIMIT_SEC = 300.0
 FIREWALL_RULE_NAME = "OGK-AGENT-BLOCK"
 WARN_THRESHOLDS_SEC = (600, 300, 60)
 GRACE_PERIOD_SEC = 60.0
-NOTICE_BEFORE_LOCK_SEC = 15.0
+NOTICE_BEFORE_LOCK_SEC = 3.0
 LOCK_COOLDOWN_SEC = 10.0
 MAX_EVENTS_PER_BATCH = 50
 LOCAL_TOKEN_NAME = "local_token"
@@ -203,6 +203,30 @@ def is_allowed_by_schedule(schedule_7x48, now_dt=None):
         return True
     slot_idx = dt.hour * 2 + (1 if dt.minute >= 30 else 0)
     return bool(slots[slot_idx])
+
+
+def seconds_to_next_slot(now_dt: datetime) -> float:
+    passed: float = (now_dt.minute % 30) * 60 + now_dt.second + now_dt.microsecond / 1_000_000
+    return 1800.0 - passed
+
+
+def next_tick_delay(interval: float, lock_due_in: float | None, slot_due_in: float) -> float:
+    delay: float = max(2.0, interval)
+    if lock_due_in is not None:
+        delay = min(delay, lock_due_in)
+    delay = min(delay, slot_due_in)
+    return max(0.1, delay + 0.05)
+
+
+def wait_for_next_tick(wake: threading.Event, stop_event: threading.Event | None, delay: float) -> None:
+    deadline: float = time.monotonic() + delay
+    left: float = delay
+    while left > 0:
+        stopping: bool = bool(stop_event and stop_event.is_set())
+        if stopping or wake.wait(min(0.2, left)):
+            break
+        left = deadline - time.monotonic()
+    wake.clear()
 
 
 def today_str() -> str:
@@ -1103,6 +1127,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         threading.Thread(target=capture_dns_worker, daemon=True).start()
 
     stop_workers = threading.Event()
+    wake_main = threading.Event()
     last_cfg_save_mono = time.monotonic()
 
     def flush_config_locked() -> None:
@@ -1165,6 +1190,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                 snapshot = json.loads(json.dumps(cfg, ensure_ascii=False))
         if snapshot is not None:
             threading.Thread(target=save_config, args=(snapshot,), daemon=True).start()
+        wake_main.set()
 
     ws_client = AgentWSClient(server_url, device_id, token, handle_ws_cmd)
     ws_client.start()
@@ -1297,6 +1323,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
             domains_to_apply: list[str] | None = None
             with cfg_lock:
                 state_ref["is_online"] = online
+                lock_changed: bool = hb_force_locked is not None and hb_force_locked != bool(state_ref.get("force_locked", False))
                 if hb_force_locked is not None:
                     state_ref["force_locked"] = hb_force_locked
                 if remote_summary is not None:
@@ -1319,6 +1346,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
             if domains_to_apply is not None:
                 trigger_hosts_async(domains_to_apply)
+            if lock_changed or domains_to_apply is not None:
+                wake_main.set()
 
             stop_workers.wait(max(2, args.interval))
 
@@ -1466,7 +1495,10 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     locked_since_notice = False
                     grace_started_mono, grace_reason = now_mono, why
                     title = "Máy sắp bị khóa"
-                    msg = f"Lý do: {why}.\nSau khoảng {int(wait)} giây máy sẽ khóa và một số ứng dụng sẽ đóng. Em hãy lưu bài nhé."
+                    msg = f"Lý do: {why}.\nSau khoảng {int(wait)} giây máy sẽ khóa và một số ứng dụng sẽ đóng."
+                    can_save: bool = wait >= 30
+                    if can_save:
+                        msg += " Em hãy lưu bài nhé."
                     with cfg_lock:
                         state_ref.setdefault("pending_notifications", []).append({"id": f"lock-{int(time.time())}", "title": title, "message": msg})
                     if not args.no_popup:
@@ -1517,10 +1549,13 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
                     cfg.setdefault("offline_queue", []).extend(new_events)
                     flush_config_locked()
 
-            if stop_event:
-                stop_event.wait(max(2, args.interval))
-            else:
-                time.sleep(max(2, args.interval))
+            locking_soon: bool = grace_started_mono is not None and not do_lock_apps and (force_locked or not schedule_ok or used_seconds >= limit_sec)
+            lock_due_in: float | None = wait - (time.monotonic() - grace_started_mono) if locking_soon else None
+            slot_due_in: float = seconds_to_next_slot(local_now())
+            bonus_left: float = float(state_ref.get("bonus_until_mono", 0.0)) - time.monotonic()
+            if bonus_left > 0:
+                slot_due_in = min(slot_due_in, bonus_left)
+            wait_for_next_tick(wake_main, stop_event, next_tick_delay(args.interval, lock_due_in, slot_due_in))
     except KeyboardInterrupt:
         safe_log("\n[agent] Da dung theo yeu cau (Ctrl+C).")
     finally:
