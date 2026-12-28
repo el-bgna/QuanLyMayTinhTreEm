@@ -1483,7 +1483,7 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
 
     sched_to_save = dict(payload.schedule_7x48 or {})
-    sched_to_save["_allowed_apps"] = [a for a in old_schedule.get("_allowed_apps", []) if a not in clean_apps]
+    sched_to_save["_allowed_apps"] = [a for a in old_schedule.get("_allowed_apps", []) if not _is_blocked(a, clean_domains, clean_apps)]
     sched_to_save["_reasons"] = {"domains": domain_reasons, "apps": app_reasons}
     sched_to_save["_quota"] = {
         "weekday": payload.quota_weekday if payload.quota_weekday is not None else old_quota.get("weekday", new_limit),
@@ -1526,6 +1526,14 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     }
 
 
+def _is_blocked(name: str, blocked_domains: list[str], blocked_apps: list[str]) -> bool:
+    """Mục cho phép có trùng danh sách chặn không ("winword" và "winword.exe" là một)."""
+    name = name.strip().lower()
+    if name.removesuffix(".exe") in {a.strip().lower().removesuffix(".exe") for a in blocked_apps}:
+        return True
+    return not name.endswith(".exe") and to_registrable_domain(name) in blocked_domains
+
+
 @app.put("/policy/{device_id}/block-list", dependencies=[Depends(require_dashboard)])
 async def set_block_list(device_id: str, payload: BlockListRequest, request: Request, db: Session = Depends(get_db)):
     """Chỉ lưu danh sách chặn; giữ nguyên hạn mức, lịch, giờ cộng thêm và trạng thái khóa."""
@@ -1544,7 +1552,7 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
         raise HTTPException(status_code=400, detail="Thiếu lí do chặn: " + ", ".join(missing))
 
     sched = json.loads(policy.schedule_7x48_json or "{}")
-    sched["_allowed_apps"] = [a for a in sched.get("_allowed_apps", []) if a not in apps]
+    sched["_allowed_apps"] = [a for a in sched.get("_allowed_apps", []) if not _is_blocked(a, domains, apps)]
     sched["_reasons"] = {
         "domains": {d: dom_reasons[d] for d in domains},
         "apps": {a: app_reasons[a] for a in apps},
@@ -1561,7 +1569,8 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
     audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
     db.commit()
     await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
-    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps}
+    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps,
+            "allowed_apps": sched["_allowed_apps"]}
 
 
 @app.put("/policy/{device_id}/allow-list", dependencies=[Depends(require_dashboard)])
@@ -1573,7 +1582,9 @@ async def set_allow_list(device_id: str, payload: AllowListRequest, request: Req
         raise HTTPException(status_code=404, detail="Policy not found")
     before = audit.policy_snapshot(policy)
     allowed = list(dict.fromkeys(a.strip().lower() for a in payload.allowed_apps if a.strip()))
-    overlap = [a for a in allowed if a in json.loads(policy.blocked_apps_json or "[]")]
+    blocked_domains = json.loads(policy.blocked_domains_json or "[]")
+    blocked_apps = json.loads(policy.blocked_apps_json or "[]")
+    overlap = [a for a in allowed if _is_blocked(a, blocked_domains, blocked_apps)]
     if overlap:
         raise HTTPException(status_code=400, detail="Đang nằm trong danh sách chặn: " + ", ".join(overlap))
     sched = json.loads(policy.schedule_7x48_json or "{}")
