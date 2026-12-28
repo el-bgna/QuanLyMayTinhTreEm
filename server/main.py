@@ -1479,11 +1479,12 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     domain_reasons = {d: norm_dom_reasons[d] for d in clean_domains}
     app_reasons = {a: norm_app_reasons[a] for a in clean_apps}
 
+    reject_allowed_apps(policy, clean_apps)
     new_limit = max(0, int(payload.daily_limit_minutes))
     sig = sign_policy_payload(device_id, next_version, new_limit, clean_domains)
 
     sched_to_save = dict(payload.schedule_7x48 or {})
-    sched_to_save["_allowed_apps"] = [a for a in old_schedule.get("_allowed_apps", []) if not _is_blocked(a, clean_domains, clean_apps)]
+    sched_to_save["_allowed_apps"] = old_schedule.get("_allowed_apps", [])
     sched_to_save["_reasons"] = {"domains": domain_reasons, "apps": app_reasons}
     sched_to_save["_quota"] = {
         "weekday": payload.quota_weekday if payload.quota_weekday is not None else old_quota.get("weekday", new_limit),
@@ -1526,12 +1527,16 @@ async def update_policy(device_id: str, payload: PolicyUpdateRequest, request: R
     }
 
 
-def _is_blocked(name: str, blocked_domains: list[str], blocked_apps: list[str]) -> bool:
-    """Mục cho phép có trùng danh sách chặn không ("winword" và "winword.exe" là một)."""
-    name = name.strip().lower()
-    if name.removesuffix(".exe") in {a.strip().lower().removesuffix(".exe") for a in blocked_apps}:
-        return True
-    return not name.endswith(".exe") and to_registrable_domain(name) in blocked_domains
+def reject_allowed_apps(policy, apps: list[str]) -> None:
+    """Khong cho them MOI vao danh sach chan mot app dang luon duoc phep."""
+    def base(name: str) -> str:
+        return name.strip().lower().removesuffix(".exe")
+
+    allowed = {base(a) for a in json.loads(policy.schedule_7x48_json or "{}").get("_allowed_apps", [])}
+    current = {base(a) for a in json.loads(policy.blocked_apps_json or "[]")}
+    refused = [a for a in apps if base(a) in allowed - current]
+    if refused:
+        raise HTTPException(status_code=400, detail='Đang thuộc chính sách "Luôn được cho phép", không thể chặn: ' + ", ".join(refused))
 
 
 @app.put("/policy/{device_id}/block-list", dependencies=[Depends(require_dashboard)])
@@ -1551,8 +1556,8 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
     if missing:
         raise HTTPException(status_code=400, detail="Thiếu lí do chặn: " + ", ".join(missing))
 
+    reject_allowed_apps(policy, apps)
     sched = json.loads(policy.schedule_7x48_json or "{}")
-    sched["_allowed_apps"] = [a for a in sched.get("_allowed_apps", []) if not _is_blocked(a, domains, apps)]
     sched["_reasons"] = {
         "domains": {d: dom_reasons[d] for d in domains},
         "apps": {a: app_reasons[a] for a in apps},
@@ -1575,20 +1580,23 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
 
 @app.put("/policy/{device_id}/allow-list", dependencies=[Depends(require_dashboard)])
 async def set_allow_list(device_id: str, payload: AllowListRequest, request: Request, db: Session = Depends(get_db)):
-    """Ung dung luon duoc phep: khong bi chan theo ten, khong bi dong khi het gio."""
+    """Ung dung luon duoc phep: uu tien hon danh sach chan, khong bi dong khi het gio."""
     access.owned_device(db, access.current_parent(request, db), device_id)
     policy = db.query(models.Policy).filter(models.Policy.device_id == device_id).first()
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
     before = audit.policy_snapshot(policy)
     allowed = list(dict.fromkeys(a.strip().lower() for a in payload.allowed_apps if a.strip()))
-    blocked_domains = json.loads(policy.blocked_domains_json or "[]")
-    blocked_apps = json.loads(policy.blocked_apps_json or "[]")
-    overlap = [a for a in allowed if _is_blocked(a, blocked_domains, blocked_apps)]
-    if overlap:
-        raise HTTPException(status_code=400, detail="Đang nằm trong danh sách chặn: " + ", ".join(overlap))
     sched = json.loads(policy.schedule_7x48_json or "{}")
     sched["_allowed_apps"] = allowed
+    # App vua duoc cho phep thi go khoi danh sach chan, kem ca li do chan
+    allowed_base = {a.removesuffix(".exe") for a in allowed}
+    blocked = json.loads(policy.blocked_apps_json or "[]")
+    kept = [a for a in blocked if a.strip().lower().removesuffix(".exe") not in allowed_base]
+    policy.blocked_apps_json = json.dumps(kept)
+    reasons = sched.get("_reasons", {})
+    if "apps" in reasons:
+        reasons["apps"] = {k: v for k, v in reasons["apps"].items() if k in kept}
     policy.schedule_7x48_json = json.dumps(sched, ensure_ascii=False)
     policy.policy_version = policy.policy_version + 1
     policy.signature = sign_policy_payload(device_id, policy.policy_version, policy.daily_limit_minutes,
