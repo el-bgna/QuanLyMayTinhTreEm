@@ -10,6 +10,10 @@ Nguyên tắc: chỉ thu siêu dữ liệu sử dụng. Không thu URL đầy đ
 |---|---|---|---|
 | Email, mật khẩu đã băm của phụ huynh | Đăng nhập, phân quyền | Đến khi xóa tài khoản thủ công | Email: phụ huynh đó, phụ huynh liên kết, admin. Mật khẩu: không ai |
 | Phiên đăng nhập | Giữ đăng nhập | 12 giờ hoặc đến khi đăng xuất | Không hiển thị |
+| Tên người dùng nội bộ của phụ huynh (lấy từ phần trước @ của email) | Định danh bản ghi phụ huynh | Đến khi xóa thủ công | Không hiển thị |
+| Liên kết phụ huynh: email người xin liên kết, hồ sơ trẻ, trạng thái | Để hai phụ huynh cùng quản lý, có sự đồng ý của phụ huynh chính | Đến khi xóa thủ công (gỡ quyền chỉ đổi trạng thái) | Phụ huynh chính, phụ huynh được liên kết |
+| Tài khoản admin: email, mật khẩu đã băm | Khóa, mở tài khoản phụ huynh | Đến khi xóa thủ công | Admin đó. Mật khẩu: không ai |
+| Vân tay thiết bị (mã băm của MachineGuid Windows, không gửi giá trị gốc) | Từ chối token bị chép sang máy khác | Đến khi xóa thủ công | Không hiển thị |
 | Tên hồ sơ của trẻ | Phân biệt các con | Đến khi xóa thủ công | Phụ huynh, trẻ |
 | Tên máy, ID thiết bị, hệ điều hành, phiên bản agent | Nhận ra đúng máy, kiểm tra tương thích | Đến khi xóa thủ công (gỡ thiết bị chỉ thu hồi token) | Phụ huynh, trẻ |
 | Trạng thái kết nối, lần liên lạc cuối, thời gian đã dùng | Áp hạn mức, hiển thị máy đang bật | Bị ghi đè mỗi nhịp tim | Phụ huynh, trẻ |
@@ -56,5 +60,9 @@ Chào em! Máy tính này có một chương trình giúp em và ba mẹ cùng q
 - Xem những gì đã được ghi, ở mục "Góc của em".
 - Xem ba mẹ đã đổi quy tắc nào.
 - Hỏi ba mẹ vì sao một trang bị chặn, hoặc bấm xin mở.
+
+**Lưu bao lâu:** những gì em dùng và những lần em xin phép được tự xóa sau 90 ngày. Danh sách ba mẹ đã đổi quy tắc thì được giữ lại.
+
+**Ai xem được:** em và ba mẹ (người được ba mẹ đồng ý cho cùng quản lý). Người khác không xem được trên chương trình, trừ người giữ máy chủ về mặt kỹ thuật.
 
 Biểu tượng nhỏ ở góc màn hình cho em biết chương trình đang chạy.

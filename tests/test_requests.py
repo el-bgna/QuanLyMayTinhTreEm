@@ -95,6 +95,21 @@ class UnblockRequestTest(unittest.TestCase):
         self.assertEqual((policy["blocked_apps"], policy["app_reasons"]), ([], {}))
 
 
+class AllowBlockConflictTest(unittest.TestCase):
+    def test_block_list_wins_over_allow_list(self):
+        api, device = new_device("conflict@example.com")
+        allow = lambda *names: api.put(f"/policy/{device}/allow-list", json={"allowed_apps": list(names)})
+        self.assertEqual(allow("winword", "notepad.exe").status_code, 200)
+        saved = api.put(f"/policy/{device}/block-list", json={
+            "blocked_domains": ["github.com"], "blocked_apps": ["winword.exe"],
+            "domain_reasons": {"github.com": "a"}, "app_reasons": {"winword.exe": "b"},
+        }).json()
+        self.assertEqual(saved["allowed_apps"], ["notepad.exe"])
+        for name in ("winword.exe", "WinWord", "github.com", "www.github.com"):
+            self.assertEqual(allow(name).status_code, 400, name)
+        self.assertEqual(api.get(f"/policy/{device}").json()["allowed_apps"], ["notepad.exe"])
+
+
 class OfflineDeviceTest(unittest.TestCase):
     def test_new_day_applies_while_device_is_off(self):
         api, device = new_device("offline@example.com")

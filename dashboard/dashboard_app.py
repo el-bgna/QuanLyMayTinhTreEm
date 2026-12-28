@@ -91,6 +91,7 @@ def load_auth_store() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, st
 
 USERS, SESSIONS = load_auth_store()
 SELECTED_DEVICE: dict[str, str] = {}
+ALLOW_ERRORS: dict[str, str] = {}
 
 
 def render_page(
@@ -896,6 +897,7 @@ def parent_dashboard(
             "auto_pair": pair == "new",
             "link_error": link_error,
             "link_sent": bool(link_sent),
+            "allow_error": ALLOW_ERRORS.pop(user["email"], None),
             **data,
         },
     )
@@ -982,7 +984,9 @@ def save_allow_list(request: Request, allowed_apps: str = Form(""), csrf_token: 
                 headers=server_headers(request, user["email"]),
                 json={"allowed_apps": allowed_apps.split(",")},
             )
-            if r.status_code >= 400:
+            if r.status_code == 400:
+                ALLOW_ERRORS[user["email"]] = r.json().get("detail", "Không lưu được")
+            elif r.status_code >= 400:
                 raise HTTPException(status_code=r.status_code, detail=r.json().get("detail", "Không lưu được"))
     return RedirectResponse("/dashboard", status_code=302)
 

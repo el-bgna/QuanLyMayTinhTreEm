@@ -3,7 +3,7 @@
 ## 1. Phạm vi sử dụng hợp pháp
 
 - Chỉ dùng cho phụ huynh hoặc người giám hộ hợp pháp, trên máy tính của con mình hoặc trẻ mình giám hộ.
-- Việc cài đặt cần quyền Administrator trên máy đó và mã ghép đôi do phụ huynh tạo. Đây là điểm ghi nhận sự đồng ý (Nghị định 13/2023/NĐ-CP).
+- Việc cài đặt cần quyền Administrator trên máy đó và mã ghép đôi do phụ huynh tạo. Đây là điểm ghi nhận sự đồng ý (Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 và Nghị định 356/2025/NĐ-CP).
 - Trẻ phải được biết: biểu tượng luôn hiển thị, có màn hình "Ứng dụng ghi nhận gì về em?".
 - **Cấm** dùng để theo dõi người lớn (vợ, chồng, người yêu, nhân viên, bạn bè) hoặc theo dõi bất kỳ ai mà họ không biết.
 

@@ -609,6 +609,8 @@
           const res = await fetch("/api/block-list", { method: "POST", headers: { "Content-Type": "application/json" }, body });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.detail || "mã lỗi " + res.status);
+          const allowInput = document.querySelector('input[name="allowed_apps"]');
+          if (allowInput && data.allowed_apps) allowInput.value = data.allowed_apps.join(", ");
           setStatus("Đã lưu (Policy v" + data.policy_version + "). Máy của bé sẽ nhận sau vài giây.", "#16a34a");
         } catch (err) {
           setStatus("CHƯA LƯU ĐƯỢC: " + err.message, "#dc2626");

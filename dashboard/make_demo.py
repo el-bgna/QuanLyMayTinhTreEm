@@ -5,7 +5,7 @@ from server.database import SessionLocal
 
 DEMO_EMAIL = "demo@ogk.test"
 DEMO_PASSWORD = "PhuHuynhDemo#2026"
-DEMO_CHILD = "Bé Demo"
+DEMO_CHILD = "Demo"
 
 
 def ensure_demo_child(password_hash: str) -> int:
@@ -18,6 +18,9 @@ def ensure_demo_child(password_hash: str) -> int:
             db.add(child)
             db.commit()
             db.refresh(child)
+        if child.name == "Bé Demo":
+            child.name = DEMO_CHILD
+            db.commit()
         return child.id
     finally:
         db.close()

@@ -119,6 +119,16 @@ Agent được cài vào `C:\Program Files\OGK\agent`.
 
 Để thử chặn theo phân loại, truy cập `http://ruou.vidu.test` trên máy trẻ. Nhóm "không phù hợp lứa tuổi" dùng 10 tên miền mô phỏng đuôi `.vidu.test` trong `agent/categories.csv`. Đuôi `.test` được dành riêng cho thử nghiệm, không trỏ tới trang thật.
 
+### Chạy kiểm thử tự động
+
+Chạy `start_server.bat` ít nhất một lần để có `.venv`, chạy `stop_server.bat`, rồi:
+
+```bat
+.venv\Scripts\python tests\run_all.py
+```
+
+Kết quả được chia hai nhóm: unit test và kịch bản tích hợp. Test dùng cơ sở dữ liệu tạm, không đụng dữ liệu thật. Dùng lệnh trên, không dùng `pytest`.
+
 ## 8. Sử dụng nhanh
 
 | Việc cần làm | Trên dashboard |

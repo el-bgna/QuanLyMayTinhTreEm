@@ -1574,7 +1574,8 @@ async def set_block_list(device_id: str, payload: BlockListRequest, request: Req
     audit.write_audit(db, actor_name, "update_policy", device_id, client_ip, old_value, new_value, {"policy_version": policy.policy_version})
     db.commit()
     await ws_manager.push_command(device_id, "sync_policy", {"policy_version": policy.policy_version})
-    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps}
+    return {"policy_version": policy.policy_version, "blocked_domains": domains, "blocked_apps": apps,
+            "allowed_apps": sched["_allowed_apps"]}
 
 
 @app.put("/policy/{device_id}/allow-list", dependencies=[Depends(require_dashboard)])

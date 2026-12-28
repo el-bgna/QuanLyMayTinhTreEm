@@ -52,7 +52,7 @@
 ### Giai đoạn 4: Hoàn thiện mã và tài liệu (Claude)
 
 - **Nhóm:** Tổng hợp kết quả, dọn tệp thừa, viết hướng dẫn cài đặt và sử dụng.
-- **Claude:** Viết mã sửa lỗi, soạn một số tài liệu, gợi ý ca kiểm thử biên.
+- **Claude:** Viết mã sửa lỗi, soạn một số tài liệu, gợi ý ca kiểm thử biên; viết unit test, kịch bản tích hợp và trình chạy `tests/run_all.py`.
 - **Kiểm chứng:** Nhóm đã chạy lại toàn bộ các ca kiểm thử trong thư mục `tests/` trên cả máy thật và máy ảo Windows, đồng thời thử nghiệm trực tiếp các tính năng trên giao diện Dashboard (cấu hình và hiển thị hạn mức ngày thường/cuối tuần, bảng Top 10 ứng dụng, định dạng thời gian `< 1 phút`, hành vi dừng tính giờ khi khóa máy `Win + L`, và danh sách miễn chặn). Tất cả kịch bản đều cho kết quả ổn định, khớp với log thực tế và cơ sở dữ liệu trước khi gộp vào nhánh `main`.
 
 ---
