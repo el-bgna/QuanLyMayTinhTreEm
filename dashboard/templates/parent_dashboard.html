@@ -133,12 +133,68 @@
 
 <div class="card">
   <strong>Ứng dụng luôn được phép</strong>
-  <div class="hint-text">Không bị chặn theo tên và không bị đóng khi hết giờ. Cách nhau bằng dấu phẩy, ví dụ: winword.exe, notepad.exe</div>
-  <form method="post" action="/allow-list">
+  <div class="hint-text">Không bị chặn theo tên và không bị đóng khi hết giờ. Bấm "Xác nhận" hoặc "Xóa" là lưu ngay.</div>
+  <form method="post" action="/allow-list" id="allow-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="text" name="allowed_apps" value="{{ child.allowed_apps }}" style="width:100%;">
-    <button type="submit">Lưu danh sách cho phép</button>
+    <input type="hidden" name="allowed_apps" id="allowed_apps_hidden" value="{{ child.allowed_apps }}">
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin:10px 0;">
+      <input id="allow_name_input" type="text" placeholder="Tên ứng dụng (vd: winword.exe)" autocomplete="off" style="flex:1 1 220px;">
+      <button type="submit" class="primary">Xác nhận</button>
+    </div>
   </form>
+  <h4>Danh sách</h4>
+  <div class="table-wrap">
+    <table id="allow_table">
+      <thead>
+        <tr>
+          <th style="width:90px;">Loại</th>
+          <th>Tên</th>
+          <th style="width:90px;">Thao tác</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <script>
+    (function () {
+      const form = document.getElementById("allow-form");
+      const hidden = document.getElementById("allowed_apps_hidden");
+      const input = document.getElementById("allow_name_input");
+      const tbody = document.querySelector("#allow_table tbody");
+      const base = (name) => name.replace(/\.exe$/, "");
+      const apps = hidden.value.split(",").map((a) => a.trim().toLowerCase()).filter(Boolean);
+
+      function save(list) {
+        hidden.value = list.join(", ");
+        form.submit();
+      }
+
+      apps.forEach((name, idx) => {
+        const row = tbody.insertRow();
+        row.insertCell().textContent = "App";
+        row.insertCell().appendChild(document.createElement("strong")).textContent = name;
+        const btn = row.insertCell().appendChild(document.createElement("button"));
+        btn.type = "button";
+        btn.textContent = "Xóa";
+        btn.addEventListener("click", () => save(apps.filter((_, i) => i !== idx)));
+      });
+      if (!apps.length) {
+        const cell = tbody.insertRow().insertCell();
+        cell.colSpan = 3;
+        cell.className = "hint-text";
+        cell.textContent = "Chưa có ứng dụng nào trong danh sách luôn được phép.";
+      }
+
+      // Bấm "Xác nhận" hoặc Enter trong ô nhập
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        let name = input.value.trim().toLowerCase().split(/[\\/]/).pop();
+        if (!name) return;
+        if (!name.endsWith(".exe")) name += ".exe";
+        save(apps.filter((a) => base(a) !== base(name)).concat(name));
+      });
+    })();
+  </script>
 </div>
 
 <div class="card">
@@ -445,6 +501,8 @@
   (function () {
     const INIT_DOM_REASONS = {{ (child.domain_reasons | default({})) | tojson }};
     const INIT_APP_REASONS = {{ (child.app_reasons | default({})) | tojson }};
+    const ALLOWED_APPS = String({{ (child.allowed_apps | default("")) | tojson }})
+      .split(",").map((a) => a.trim().toLowerCase().replace(/\.exe$/, "")).filter(Boolean);
     const nameInput = document.getElementById("block_name_input");
     const reasonInput = document.getElementById("block_reason_input");
     const confirmBtn = document.getElementById("confirm_block_btn");
@@ -573,6 +631,11 @@
           if (!confirm('"' + name + '" không phải tên miền đầy đủ. Chặn ỨNG DỤNG "' + name + '.exe"?\n(Muốn chặn web, chọn Hủy rồi nhập dạng ' + name + '.com)')) return false;
           kind = "app";
           name += ".exe";
+        }
+        if (kind === "app" && ALLOWED_APPS.includes(name.replace(/\.exe$/, ""))) {
+          setStatus('Không thể chặn "' + name + '": ứng dụng này đang thuộc chính sách "Luôn được cho phép" chạy. Hãy xóa nó khỏi danh sách "Luôn được cho phép" trước.', "#dc2626");
+          statusEl.scrollIntoView({ block: "nearest" });
+          return false;
         }
         entries = entries.filter((e) => !(e.kind === kind && e.name === name));
         entries.push({ kind, name, reason });
