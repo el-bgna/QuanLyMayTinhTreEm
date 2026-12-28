@@ -1,5 +1,6 @@
 import csv
 import sys
+import unittest
 from pathlib import Path
 
 AGENT = Path(__file__).resolve().parents[1] / "agent"
@@ -12,24 +13,27 @@ with open(AGENT / "categories.csv", encoding="utf-8") as f:
     ROWS = list(csv.DictReader(f))
 
 
-def test_table_size_and_groups():
-    assert len({r["domain"] for r in ROWS}) >= 200
-    assert len({r["category"] for r in ROWS}) == 5
+class CategoryTest(unittest.TestCase):
+    def test_table_size_and_groups(self):
+        self.assertGreaterEqual(len({r["domain"] for r in ROWS}), 200)
+        self.assertEqual(len({r["category"] for r in ROWS}), 5)
+
+    def test_default_policy(self):
+        c = DomainCategorizer()
+        self.assertTrue(c.is_blocked("www.facebook.com"))
+        self.assertTrue(c.is_blocked("roblox.com."))
+        self.assertFalse(c.is_blocked("vi.wikipedia.org"))
+        self.assertEqual(c.classify("example.org"), "chua_phan_loai")
+        self.assertFalse(c.is_blocked("notfacebook.com"))
+
+    def test_proxy_blocks_by_category_and_parent_list(self):
+        p = LocalDNSProxy()
+        p.update_policy(["example.net"])
+        p.categorizer.table["vidu-khong-phu-hop.test"] = "khong_phu_hop"
+        self.assertTrue(p._is_blocked("vidu-khong-phu-hop.test"))
+        self.assertTrue(p._is_blocked("a.example.net"))
+        self.assertFalse(p._is_blocked("hocmai.vn"))
 
 
-def test_default_policy():
-    c = DomainCategorizer()
-    assert c.is_blocked("www.facebook.com")
-    assert c.is_blocked("roblox.com.")
-    assert not c.is_blocked("vi.wikipedia.org")
-    assert c.classify("example.org") == "chua_phan_loai"
-    assert not c.is_blocked("notfacebook.com")
-
-
-def test_proxy_blocks_by_category_and_parent_list():
-    p = LocalDNSProxy()
-    p.update_policy(["example.net"])
-    p.categorizer.table["vidu-khong-phu-hop.test"] = "khong_phu_hop"
-    assert p._is_blocked("vidu-khong-phu-hop.test")
-    assert p._is_blocked("a.example.net")
-    assert not p._is_blocked("hocmai.vn")
+if __name__ == "__main__":
+    unittest.main()
