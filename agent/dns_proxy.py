@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import os
 import socket
 import struct
 import threading
@@ -101,6 +103,35 @@ def _build_a_response(query: bytes, qend: int, ipv4_list: list[str], ttl: int = 
         ancount += 1
     counts = struct.pack("!HHHH", qdcount, ancount, 0, 0)
     return tx_id + flags + counts + question + answers
+
+
+def _build_query(tx_id: bytes, host: str, qtype: int) -> bytes:
+    header: bytes = tx_id + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
+    labels: list[str] = _normalize_domain(host).split(".")
+    qname: bytes = b"".join(bytes([len(label)]) + label.encode("ascii") for label in labels if label)
+    return header + qname + b"\x00" + struct.pack("!HH", qtype, 1)
+
+
+def _parse_answer_ips(response: bytes) -> list[str]:
+    ips: list[str] = []
+    if len(response) < 12:
+        return ips
+    qdcount, ancount = struct.unpack("!HH", response[4:8])
+    offset: int = 12
+    for _ in range(qdcount):
+        offset = _parse_qname(response, offset)[1] + 4
+    for _ in range(ancount):
+        offset = _parse_qname(response, offset)[1]
+        if offset + 10 > len(response):
+            break
+        rtype, _rclass, _ttl, length = struct.unpack("!HHIH", response[offset : offset + 10])
+        offset += 10
+        data: bytes = response[offset : offset + length]
+        offset += length
+        is_address: bool = (rtype == 1 and len(data) == 4) or (rtype == 28 and len(data) == 16)
+        if is_address:
+            ips.append(str(ipaddress.ip_address(data)))
+    return ips
 
 
 class LocalDNSProxy:
@@ -217,6 +248,21 @@ class LocalDNSProxy:
             except Exception:
                 continue
         return None
+
+    def resolve_upstream_ips(self, host: str) -> list[str] | None:
+        ips: list[str] = []
+        answered: bool = False
+        for qtype in (1, 28):
+            tx_id: bytes = os.urandom(2)
+            try:
+                response: bytes | None = self._forward_upstream(_build_query(tx_id, host, qtype))
+            except (UnicodeError, ValueError):
+                return []
+            is_reply: bool = response is not None and len(response) >= 12 and response[:2] == tx_id and (response[3] & 0x0F) in (0, 3)
+            if is_reply:
+                answered = True
+                ips.extend(_parse_answer_ips(response))
+        return ips if answered else None
 
     def _send_safe(self, payload: bytes, addr: tuple, sock: socket.socket) -> bool:
         try:

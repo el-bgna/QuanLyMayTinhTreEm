@@ -3,6 +3,7 @@ import sys
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 
@@ -89,6 +90,23 @@ class BlockRuleTest(unittest.TestCase):
     def test_rule_matches_subdomain_only_on_label_boundary(self):
         self.assertEqual(block_notice.match_rule("m.facebook.com", ["facebook.com"]), "facebook.com")
         self.assertFalse(block_notice.match_rule("notfacebook.com", ["facebook.com"]))
+
+
+class FirewallLookupTest(unittest.TestCase):
+    def test_blocked_domain_ips_come_from_upstream_not_hosts_file(self):
+        def answer_like_upstream(query: bytes) -> bytes:
+            qtype: int = struct.unpack("!H", query[-4:-2])[0]
+            address: bytes = bytes([93, 184, 216, 34]) if qtype == 1 else bytes(15) + b"\x01"
+            record: bytes = struct.pack("!HHHIH", 0xC00C, qtype, 1, 60, len(address)) + address
+            return query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + query[12:] + record
+
+        proxy = dns_proxy.LocalDNSProxy("127.0.0.1", 0)
+        with mock.patch.object(proxy, "_forward_upstream", answer_like_upstream):
+            with mock.patch.object(agent, "_IP_RESOLVER", proxy.resolve_upstream_ips):
+                self.assertEqual(agent._resolve_domain_ips(["example.org"]), ["93.184.216.34"])
+        with mock.patch.object(proxy, "_forward_upstream", return_value=None):
+            with mock.patch.object(agent, "_IP_RESOLVER", proxy.resolve_upstream_ips):
+                self.assertIsNone(agent._resolve_domain_ips(["example.org"]))
 
 
 class ClockTest(unittest.TestCase):

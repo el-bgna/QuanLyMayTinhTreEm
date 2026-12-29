@@ -4,6 +4,7 @@ import ctypes
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import ipaddress
 import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -64,6 +65,10 @@ _DNS_RESTORE_LOCK = threading.Lock()
 _DNS_RESTORED_ONCE = False
 _LAST_POPUP_AT: dict[str, float] = {}
 _LAST_HOSTS_SIGNATURE: tuple[str, ...] | None = None
+_IP_RESOLVER = None
+_FIREWALL_LOCK = threading.Lock()
+FIREWALL_REFRESH_SEC = 300
+FIREWALL_RETRY_SEC = 30
 _CONFIG_SAVE_LOCK = threading.Lock()
 
 
@@ -557,42 +562,58 @@ class AgentWSClient:
                 pass
 
 
-def _resolve_domain_ips(domains: list[str]) -> list[str]:
+def _resolve_domain_ips(domains: list[str]) -> list[str] | None:
     ips: set[str] = set()
     targets: set[str] = set()
     for d in domains:
         targets.add(d)
         targets.add(f"www.{d}")
+    if _IP_RESOLVER is None:
+        return None
+    answered: bool = False
     for host in targets:
-        try:
-            for info in socket.getaddrinfo(host, None):
-                ip = info[4][0]
-                if ip and ip not in ("127.0.0.1", "::1", "0.0.0.0"):
-                    ips.add(ip)
-        except Exception:
-            pass
-    return sorted(ips)
+        found: list[str] | None = _IP_RESOLVER(host)
+        if found is None:
+            continue
+        answered = True
+        for ip in found:
+            is_public: bool = ipaddress.ip_address(ip).is_global
+            if is_public:
+                ips.add(ip)
+    return sorted(ips) if answered else None
 
 
-def _sync_firewall_block(domains: list[str]) -> None:
+def _sync_firewall_block(domains: list[str]) -> bool:
     if os.name != "nt":
-        return
-    try:
-        subprocess.run(
-            ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE_NAME}"],
-            capture_output=True, text=True, timeout=6,
-        )
-        if not domains:
-            return
-        ips = _resolve_domain_ips(domains)
-        for idx in range(0, len(ips), 150):
-            chunk = ",".join(ips[idx:idx + 150])
+        return True
+    with _FIREWALL_LOCK:
+        try:
+            ips: list[str] | None = _resolve_domain_ips(domains) if domains else []
+            lookup_failed: bool = ips is None
+            if lookup_failed:
+                return False
             subprocess.run(
-                ["netsh", "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE_NAME}", "dir=out", "action=block", f"remoteip={chunk}", "enable=yes"],
+                ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE_NAME}"],
                 capture_output=True, text=True, timeout=6,
             )
-    except Exception:
-        pass
+            for idx in range(0, len(ips), 150):
+                chunk: str = ",".join(ips[idx:idx + 150])
+                subprocess.run(
+                    ["netsh", "advfirewall", "firewall", "add", "rule", f"name={FIREWALL_RULE_NAME}", "dir=out", "action=block", f"remoteip={chunk}", "enable=yes"],
+                    capture_output=True, text=True, timeout=6,
+                )
+            return True
+        except Exception as exc:
+            safe_log(f"[agent] Khong cap nhat duoc luat tuong lua: {exc}")
+            return False
+
+
+def firewall_refresh_worker(stop_event: threading.Event) -> None:
+    delay: float = FIREWALL_RETRY_SEC
+    while not stop_event.wait(delay):
+        domains: list[str] = list(_LAST_HOSTS_SIGNATURE or ())
+        synced: bool = not domains or _sync_firewall_block(domains)
+        delay = FIREWALL_REFRESH_SEC if synced else FIREWALL_RETRY_SEC
 
 
 def apply_hosts_block(blocked_domains: list[str], force: bool = False) -> bool:
@@ -1110,6 +1131,8 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
 
     dns_proxy = LocalDNSProxy("127.0.0.1", 53, discover_system_dns_upstreams() or [("1.1.1.1", 53), ("8.8.8.8", 53)], on_event=on_dns_event)
     dns_proxy.update_policy(init_pol.get("blocked_domains", []), bool(init_pol.get("safesearch_enabled", True)), bool(init_pol.get("category_block_enabled", True)))
+    global _IP_RESOLVER
+    _IP_RESOLVER = dns_proxy.resolve_upstream_ips
     threading.Thread(target=apply_hosts_block, args=(init_pol.get("blocked_domains", []), True), daemon=True).start()
     dns_proxy.start()
 
@@ -1127,6 +1150,7 @@ def main(argv: list[str] | None = None, stop_event: threading.Event | None = Non
         threading.Thread(target=capture_dns_worker, daemon=True).start()
 
     stop_workers = threading.Event()
+    threading.Thread(target=firewall_refresh_worker, args=(stop_workers,), daemon=True).start()
     wake_main = threading.Event()
     last_cfg_save_mono = time.monotonic()
 
