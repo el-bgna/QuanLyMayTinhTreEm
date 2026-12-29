@@ -63,7 +63,7 @@ def _build_servfail(query: bytes, qend: int) -> bytes:
     flags = struct.pack("!H", 0x8182)
     qdcount = struct.unpack("!H", query[4:6])[0]
     counts = struct.pack("!HHHH", qdcount, 0, 0, 0)
-    return tx_id + flags + counts + query[12:qend]
+    return tx_id + flags + counts + query[12:qend + 4]
 
 
 def _build_nxdomain(query: bytes, qend: int) -> bytes:
@@ -71,7 +71,7 @@ def _build_nxdomain(query: bytes, qend: int) -> bytes:
     flags = struct.pack("!H", 0x8583)
     qdcount = struct.unpack("!H", query[4:6])[0]
     counts = struct.pack("!HHHH", qdcount, 0, 0, 0)
-    return tx_id + flags + counts + query[12:qend]
+    return tx_id + flags + counts + query[12:qend + 4]
 
 
 def _resolve_ipv4_list(hostname: str) -> list[str]:
